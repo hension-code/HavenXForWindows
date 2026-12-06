@@ -1,0 +1,259 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type {
+  AppSettings,
+  BackupImportResult,
+  ConnectionProfile,
+  DiscoveredHost,
+  HavenStoreSnapshot,
+  HostKeyPrompt,
+  PasswordPrompt,
+  PortForwardRule,
+  PreviewOpenPayload,
+  RdpSessionInfo,
+  SftpEntry,
+  SnippetRecord,
+  SshKeyRecord,
+  TerminalSessionInfo,
+  TransferTask,
+  VncSessionInfo
+} from '@shared/types'
+
+export interface HavenApi {
+  // Window controls
+  windowMinimize: () => Promise<void>
+  windowMaximizeToggle: () => Promise<boolean>
+  windowClose: () => Promise<void>
+  windowIsMaximized: () => Promise<boolean>
+  onWindowMaximizedChange: (cb: (maximized: boolean) => void) => () => void
+
+  // Store & CRUD
+  getSnapshot: () => Promise<HavenStoreSnapshot>
+  saveProfile: (profile: ConnectionProfile) => Promise<HavenStoreSnapshot>
+  deleteProfile: (id: string) => Promise<HavenStoreSnapshot>
+  reorderProfile: (id: string, direction: 'up' | 'down') => Promise<HavenStoreSnapshot>
+  discoverLanHosts: () => Promise<DiscoveredHost[]>
+  importSshConfig: (useDefaultPath: boolean) => Promise<{ cancelled: boolean; importedCount: number; skippedCount: number }>
+  clearConnectionLogs: () => Promise<HavenStoreSnapshot>
+  onTrayQuickConnect: (cb: (profileId: string) => void) => () => void
+  onTrayLock: (cb: () => void) => () => void
+  savePortForward: (rule: PortForwardRule) => Promise<HavenStoreSnapshot>
+  deletePortForward: (id: string) => Promise<HavenStoreSnapshot>
+  saveSnippet: (snippet: SnippetRecord) => Promise<HavenStoreSnapshot>
+  deleteSnippet: (id: string) => Promise<HavenStoreSnapshot>
+  deleteKnownHost: (hostname: string, port: number) => Promise<HavenStoreSnapshot>
+  updateSettings: (patch: Partial<AppSettings>) => Promise<HavenStoreSnapshot>
+  setAppLockPassword: (password: string | null) => Promise<HavenStoreSnapshot>
+  verifyAppLockPassword: (password: string) => Promise<boolean>
+  clearTransferHistory: () => Promise<HavenStoreSnapshot>
+  onStoreUpdated: (cb: (snapshot: HavenStoreSnapshot) => void) => () => void
+
+  // SSH Keys
+  generateSshKey: (label: string, algorithm: string) => Promise<SshKeyRecord>
+  importSshKeyFromFile: (label: string, passphrase?: string) => Promise<SshKeyRecord | null>
+  importSshKeyText: (label: string, content: string, passphrase?: string) => Promise<SshKeyRecord>
+  deleteSshKey: (id: string) => Promise<HavenStoreSnapshot>
+  deployPublicKey: (profileId: string, keyId: string) => Promise<void>
+
+  // Backup (HAVEN_BACKUP_V1)
+  exportBackup: (password: string) => Promise<{ saved: boolean; filePath?: string }>
+  importBackup: (password: string) => Promise<{ cancelled: boolean; result?: BackupImportResult }>
+
+  // SSH Terminal
+  openTerminal: (profileId: string, cols: number, rows: number) => Promise<TerminalSessionInfo>
+  writeTerminal: (sessionId: string, data: string) => void
+  resizeTerminal: (sessionId: string, cols: number, rows: number) => void
+  closeTerminal: (sessionId: string) => Promise<void>
+  reconnectTerminal: (sessionId: string) => Promise<TerminalSessionInfo>
+  cancelTerminalReconnect: (sessionId: string) => Promise<void>
+  exportTerminalLog: (defaultFileName: string, content: string) => Promise<{ saved: boolean; filePath?: string }>
+  listTerminals: () => Promise<TerminalSessionInfo[]>
+  onTerminalData: (cb: (payload: { sessionId: string; data: string }) => void) => () => void
+  onTerminalState: (cb: (info: TerminalSessionInfo) => void) => () => void
+  onTerminalClosed: (cb: (payload: { sessionId: string }) => void) => () => void
+
+  // Auth / TOFU Prompts
+  onHostKeyPrompt: (cb: (prompt: HostKeyPrompt) => void) => () => void
+  respondHostKey: (requestId: string, accepted: boolean) => Promise<void>
+  onPasswordPrompt: (cb: (prompt: PasswordPrompt) => void) => () => void
+  respondPassword: (requestId: string, password: string | null) => Promise<void>
+
+  // SFTP
+  sftpListDir: (profileId: string, path?: string) => Promise<{ path: string; entries: SftpEntry[] }>
+  sftpDisconnect: (profileId: string) => Promise<void>
+  sftpMkdir: (profileId: string, remotePath: string) => Promise<void>
+  sftpRename: (profileId: string, oldPath: string, newPath: string) => Promise<void>
+  sftpDelete: (profileId: string, remotePath: string, isDirectory: boolean) => Promise<void>
+  sftpReadText: (profileId: string, remotePath: string) => Promise<string>
+  sftpWriteText: (profileId: string, remotePath: string, content: string) => Promise<void>
+  sftpReadImageDataUrl: (profileId: string, remotePath: string) => Promise<string>
+  sftpCreateMediaStreamUrl: (
+    profileId: string,
+    remotePath: string
+  ) => Promise<{ url: string; mimeType: string; token: string }>
+  sftpRevokeMediaToken: (token: string) => Promise<void>
+  sftpPickAndUpload: (profileId: string, remoteDir: string) => Promise<TransferTask[]>
+  sftpUploadLocalPaths: (
+    profileId: string,
+    localPaths: string[],
+    remoteDir: string
+  ) => Promise<TransferTask[]>
+  sftpDownloadWithDialog: (profileId: string, remotePath: string) => Promise<TransferTask | null>
+  sftpCancelTransfer: (taskId: string) => Promise<void>
+  sftpGetActiveTransfers: () => Promise<TransferTask[]>
+  onTransferUpdate: (cb: (task: TransferTask) => void) => () => void
+
+  // Desktop (VNC & RDP)
+  vncOpen: (profileId: string) => Promise<VncSessionInfo>
+  vncClose: (sessionId: string) => Promise<void>
+  vncList: () => Promise<VncSessionInfo[]>
+  onVncState: (cb: (info: VncSessionInfo) => void) => () => void
+  onVncClosed: (cb: (payload: { sessionId: string }) => void) => () => void
+
+  rdpLaunch: (profileId: string) => Promise<RdpSessionInfo>
+  rdpRelaunch: (sessionId: string) => Promise<void>
+  rdpClose: (sessionId: string) => Promise<void>
+  rdpList: () => Promise<RdpSessionInfo[]>
+  onRdpState: (cb: (info: RdpSessionInfo) => void) => () => void
+  onRdpClosed: (cb: (payload: { sessionId: string }) => void) => () => void
+
+  // Standalone Preview Window
+  openPreviewWindow: (payload: PreviewOpenPayload) => Promise<void>
+  getPreviewInitialPayload: () => Promise<PreviewOpenPayload | null>
+  onPreviewLoad: (cb: (payload: PreviewOpenPayload) => void) => () => void
+  previewWindowMinimize: () => Promise<void>
+  previewWindowFullscreenToggle: () => Promise<boolean>
+  previewWindowPinToggle: () => Promise<boolean>
+  previewWindowClose: () => Promise<void>
+  onPreviewFullscreenChange: (cb: (fs: boolean) => void) => () => void
+
+  // Utilities
+  openExternalUrl: (url: string) => Promise<void>
+  showItemInFolder: (filePath: string) => Promise<void>
+  showNotification: (title: string, body: string) => Promise<void>
+  getPathForFile: (file: File) => string
+}
+
+function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
+  const listener = (_event: Electron.IpcRendererEvent, payload: T): void => cb(payload)
+  ipcRenderer.on(channel, listener)
+  return () => {
+    ipcRenderer.removeListener(channel, listener)
+  }
+}
+
+const api: HavenApi = {
+  windowMinimize: () => ipcRenderer.invoke('window:minimize'),
+  windowMaximizeToggle: () => ipcRenderer.invoke('window:maximize-toggle'),
+  windowClose: () => ipcRenderer.invoke('window:close'),
+  windowIsMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+  onWindowMaximizedChange: (cb) => subscribe('window:maximized-changed', cb),
+
+  getSnapshot: () => ipcRenderer.invoke('store:snapshot'),
+  saveProfile: (profile) => ipcRenderer.invoke('store:save-profile', profile),
+  deleteProfile: (id) => ipcRenderer.invoke('store:delete-profile', id),
+  reorderProfile: (id, direction) => ipcRenderer.invoke('store:reorder-profile', id, direction),
+  discoverLanHosts: () => ipcRenderer.invoke('network:discover-lan'),
+  importSshConfig: (useDefaultPath) => ipcRenderer.invoke('ssh:import-config', useDefaultPath),
+  clearConnectionLogs: () => ipcRenderer.invoke('store:clear-connection-logs'),
+  onTrayQuickConnect: (cb) => subscribe('tray:quick-connect', cb),
+  onTrayLock: (cb) => subscribe('tray:lock', cb),
+  savePortForward: (rule) => ipcRenderer.invoke('store:save-forward', rule),
+  deletePortForward: (id) => ipcRenderer.invoke('store:delete-forward', id),
+  saveSnippet: (snippet) => ipcRenderer.invoke('store:save-snippet', snippet),
+  deleteSnippet: (id) => ipcRenderer.invoke('store:delete-snippet', id),
+  deleteKnownHost: (hostname, port) =>
+    ipcRenderer.invoke('store:delete-known-host', hostname, port),
+  updateSettings: (patch) => ipcRenderer.invoke('store:update-settings', patch),
+  setAppLockPassword: (password) => ipcRenderer.invoke('store:set-app-lock', password),
+  verifyAppLockPassword: (password) => ipcRenderer.invoke('store:verify-app-lock', password),
+  clearTransferHistory: () => ipcRenderer.invoke('store:clear-transfer-history'),
+  onStoreUpdated: (cb) => subscribe('store:updated', cb),
+
+  generateSshKey: (label, algorithm) => ipcRenderer.invoke('keys:generate', label, algorithm),
+  importSshKeyFromFile: (label, passphrase) =>
+    ipcRenderer.invoke('keys:import-file', label, passphrase),
+  importSshKeyText: (label, content, passphrase) =>
+    ipcRenderer.invoke('keys:import-text', label, content, passphrase),
+  deleteSshKey: (id) => ipcRenderer.invoke('keys:delete', id),
+  deployPublicKey: (profileId, keyId) => ipcRenderer.invoke('keys:deploy', profileId, keyId),
+
+  exportBackup: (password) => ipcRenderer.invoke('backup:export', password),
+  importBackup: (password) => ipcRenderer.invoke('backup:import', password),
+
+  openTerminal: (profileId, cols, rows) =>
+    ipcRenderer.invoke('terminal:open', profileId, cols, rows),
+  writeTerminal: (sessionId, data) => ipcRenderer.send('terminal:write', sessionId, data),
+  resizeTerminal: (sessionId, cols, rows) =>
+    ipcRenderer.send('terminal:resize', sessionId, cols, rows),
+  closeTerminal: (sessionId) => ipcRenderer.invoke('terminal:close', sessionId),
+  reconnectTerminal: (sessionId) => ipcRenderer.invoke('terminal:reconnect', sessionId),
+  cancelTerminalReconnect: (sessionId) => ipcRenderer.invoke('terminal:cancel-reconnect', sessionId),
+  exportTerminalLog: (defaultFileName, content) =>
+    ipcRenderer.invoke('terminal:export-log', defaultFileName, content),
+  listTerminals: () => ipcRenderer.invoke('terminal:list'),
+  onTerminalData: (cb) => subscribe('terminal:data', cb),
+  onTerminalState: (cb) => subscribe('terminal:state', cb),
+  onTerminalClosed: (cb) => subscribe('terminal:closed', cb),
+
+  onHostKeyPrompt: (cb) => subscribe('ssh:host-key-prompt', cb),
+  respondHostKey: (requestId, accepted) =>
+    ipcRenderer.invoke('ssh:respond-host-key', requestId, accepted),
+  onPasswordPrompt: (cb) => subscribe('ssh:password-prompt', cb),
+  respondPassword: (requestId, password) =>
+    ipcRenderer.invoke('ssh:respond-password', requestId, password),
+
+  sftpListDir: (profileId, path) => ipcRenderer.invoke('sftp:list', profileId, path),
+  sftpDisconnect: (profileId) => ipcRenderer.invoke('sftp:disconnect', profileId),
+  sftpMkdir: (profileId, remotePath) => ipcRenderer.invoke('sftp:mkdir', profileId, remotePath),
+  sftpRename: (profileId, oldPath, newPath) =>
+    ipcRenderer.invoke('sftp:rename', profileId, oldPath, newPath),
+  sftpDelete: (profileId, remotePath, isDirectory) =>
+    ipcRenderer.invoke('sftp:delete', profileId, remotePath, isDirectory),
+  sftpReadText: (profileId, remotePath) =>
+    ipcRenderer.invoke('sftp:read-text', profileId, remotePath),
+  sftpWriteText: (profileId, remotePath, content) =>
+    ipcRenderer.invoke('sftp:write-text', profileId, remotePath, content),
+  sftpReadImageDataUrl: (profileId, remotePath) =>
+    ipcRenderer.invoke('sftp:read-image', profileId, remotePath),
+  sftpCreateMediaStreamUrl: (profileId, remotePath) =>
+    ipcRenderer.invoke('sftp:media-url', profileId, remotePath),
+  sftpRevokeMediaToken: (token) => ipcRenderer.invoke('sftp:revoke-media', token),
+  sftpPickAndUpload: (profileId, remoteDir) =>
+    ipcRenderer.invoke('sftp:pick-upload', profileId, remoteDir),
+  sftpUploadLocalPaths: (profileId, localPaths, remoteDir) =>
+    ipcRenderer.invoke('sftp:upload-paths', profileId, localPaths, remoteDir),
+  sftpDownloadWithDialog: (profileId, remotePath) =>
+    ipcRenderer.invoke('sftp:download-dialog', profileId, remotePath),
+  sftpCancelTransfer: (taskId) => ipcRenderer.invoke('sftp:cancel-transfer', taskId),
+  sftpGetActiveTransfers: () => ipcRenderer.invoke('sftp:active-transfers'),
+  onTransferUpdate: (cb) => subscribe('sftp:transfer-update', cb),
+
+  vncOpen: (profileId) => ipcRenderer.invoke('vnc:open', profileId),
+  vncClose: (sessionId) => ipcRenderer.invoke('vnc:close', sessionId),
+  vncList: () => ipcRenderer.invoke('vnc:list'),
+  onVncState: (cb) => subscribe('vnc:state', cb),
+  onVncClosed: (cb) => subscribe('vnc:closed', cb),
+
+  rdpLaunch: (profileId) => ipcRenderer.invoke('rdp:launch', profileId),
+  rdpRelaunch: (sessionId) => ipcRenderer.invoke('rdp:relaunch', sessionId),
+  rdpClose: (sessionId) => ipcRenderer.invoke('rdp:close', sessionId),
+  rdpList: () => ipcRenderer.invoke('rdp:list'),
+  onRdpState: (cb) => subscribe('rdp:state', cb),
+  onRdpClosed: (cb) => subscribe('rdp:closed', cb),
+
+  openPreviewWindow: (payload) => ipcRenderer.invoke('preview:open', payload),
+  getPreviewInitialPayload: () => ipcRenderer.invoke('preview:get-initial'),
+  onPreviewLoad: (cb) => subscribe('preview:load', cb),
+  previewWindowMinimize: () => ipcRenderer.invoke('preview:minimize'),
+  previewWindowFullscreenToggle: () => ipcRenderer.invoke('preview:fullscreen-toggle'),
+  previewWindowPinToggle: () => ipcRenderer.invoke('preview:pin-toggle'),
+  previewWindowClose: () => ipcRenderer.invoke('preview:close'),
+  onPreviewFullscreenChange: (cb) => subscribe('preview:fullscreen-changed', cb),
+
+  openExternalUrl: (url) => ipcRenderer.invoke('util:open-external', url),
+  showItemInFolder: (filePath) => ipcRenderer.invoke('util:show-in-folder', filePath),
+  showNotification: (title, body) => ipcRenderer.invoke('util:notify', title, body),
+  getPathForFile: (file) => webUtils.getPathForFile(file)
+}
+
+contextBridge.exposeInMainWorld('havenApi', api)

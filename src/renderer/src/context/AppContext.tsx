@@ -1,0 +1,514 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
+import { getTranslations, type TranslationDict } from '@shared/i18n'
+import {
+  DEFAULT_APP_SETTINGS,
+  type AppSettings,
+  type ConnectionProfile,
+  type HavenStoreSnapshot,
+  type HostKeyPrompt,
+  type NavScreen,
+  type PasswordPrompt,
+  type PreviewSiblingItem,
+  type RdpSessionInfo,
+  type TerminalSessionInfo,
+  type TransferTask,
+  type VncSessionInfo
+} from '@shared/types'
+
+export interface ToastItem {
+  id: string
+  message: string
+  kind: 'info' | 'error' | 'warning'
+}
+
+export type { PreviewSiblingItem }
+
+interface AppContextValue {
+  snapshot: HavenStoreSnapshot
+  t: TranslationDict
+  resolvedTheme: 'dark' | 'light'
+  activeScreen: NavScreen
+  setActiveScreen: (screen: NavScreen) => void
+  toasts: ToastItem[]
+  pushToast: (message: string, kind?: ToastItem['kind']) => void
+
+  // Sessions
+  terminalSessions: TerminalSessionInfo[]
+  activeTerminalId: string | null
+  setActiveTerminalId: (id: string | null) => void
+  openTerminalForProfile: (profileId: string) => Promise<void>
+  closeTerminalSession: (sessionId: string) => Promise<void>
+  reconnectTerminalSession: (sessionId: string) => Promise<void>
+  cancelTerminalReconnect: (sessionId: string) => Promise<void>
+
+  // SFTP target
+  activeSftpProfileId: string | null
+  openSftpForProfile: (profileId: string) => void
+  activeTransfers: TransferTask[]
+
+  // Desktop (VNC / RDP)
+  vncSessions: VncSessionInfo[]
+  activeVncId: string | null
+  setActiveVncId: (id: string | null) => void
+  openVncForProfile: (profileId: string) => Promise<void>
+  closeVncSession: (sessionId: string) => Promise<void>
+
+  rdpSessions: RdpSessionInfo[]
+  launchRdpForProfile: (profileId: string) => Promise<void>
+  closeRdpSession: (sessionId: string) => Promise<void>
+
+  // Prompts & Lock
+  hostKeyPrompt: HostKeyPrompt | null
+  passwordPrompt: PasswordPrompt | null
+  respondHostKey: (accepted: boolean) => Promise<void>
+  respondPassword: (password: string | null) => Promise<void>
+  isLocked: boolean
+  lockApp: () => void
+  unlockApp: (password: string) => Promise<boolean>
+  commandPaletteOpen: boolean
+  setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>
+
+  // Standalone desktop preview window (detached from main app window)
+  openFloatingPreview: (
+    profileId: string,
+    target: PreviewSiblingItem,
+    siblings: PreviewSiblingItem[]
+  ) => Promise<void>
+
+  // Store mutation helper
+  setSnapshot: React.Dispatch<React.SetStateAction<HavenStoreSnapshot>>
+  refreshSnapshot: () => Promise<void>
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>
+  connectProfileDefault: (profile: ConnectionProfile) => Promise<void>
+}
+
+const EMPTY_SNAPSHOT: HavenStoreSnapshot = {
+  profiles: [],
+  keys: [],
+  knownHosts: [],
+  portForwards: [],
+  snippets: [],
+  settings: DEFAULT_APP_SETTINGS,
+  transferHistory: [],
+  connectionLogs: []
+}
+
+const AppContext = createContext<AppContextValue | null>(null)
+
+function timeoutToMs(timeout: AppSettings['appLockTimeout']): number {
+  switch (timeout) {
+    case 'IMMEDIATE':
+      return 5_000
+    case 'THIRTY_SECONDS':
+      return 30_000
+    case 'ONE_MINUTE':
+      return 60_000
+    case 'FIVE_MINUTES':
+      return 300_000
+    case 'NEVER':
+      return Number.POSITIVE_INFINITY
+  }
+}
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [snapshot, setSnapshot] = useState<HavenStoreSnapshot>(EMPTY_SNAPSHOT)
+  const [activeScreen, setActiveScreen] = useState<NavScreen>('connections')
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true
+  )
+
+  const [terminalSessions, setTerminalSessions] = useState<TerminalSessionInfo[]>([])
+  const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null)
+
+  const [activeSftpProfileId, setActiveSftpProfileId] = useState<string | null>(null)
+  const [activeTransfers, setActiveTransfers] = useState<TransferTask[]>([])
+
+  const [vncSessions, setVncSessions] = useState<VncSessionInfo[]>([])
+  const [activeVncId, setActiveVncId] = useState<string | null>(null)
+  const [rdpSessions, setRdpSessions] = useState<RdpSessionInfo[]>([])
+
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null)
+  const [passwordPrompt, setPasswordPrompt] = useState<PasswordPrompt | null>(null)
+  const [isLocked, setIsLocked] = useState<boolean>(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
+  const lastActivityRef = useRef<number>(Date.now())
+  const snapshotRef = useRef<HavenStoreSnapshot>(EMPTY_SNAPSHOT)
+  snapshotRef.current = snapshot
+
+  const pushToast = useCallback((message: string, kind: ToastItem['kind'] = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    setToasts((prev) => [...prev.slice(-4), { id, message, kind }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id))
+    }, 3800)
+  }, [])
+
+  const refreshSnapshot = useCallback(async () => {
+    const data = await window.havenApi.getSnapshot()
+    setSnapshot(data)
+    return
+  }, [])
+
+  // Initial load & IPC event subscriptions
+  useEffect(() => {
+    let mounted = true
+    void (async () => {
+      const [snap, terms, vncs, rdps, transfers] = await Promise.all([
+        window.havenApi.getSnapshot(),
+        window.havenApi.listTerminals(),
+        window.havenApi.vncList(),
+        window.havenApi.rdpList(),
+        window.havenApi.sftpGetActiveTransfers()
+      ])
+      if (!mounted) return
+      setSnapshot(snap)
+      if (snap.settings.appLockEnabled) {
+        setIsLocked(true)
+      }
+      setTerminalSessions(terms)
+      setVncSessions(vncs)
+      setRdpSessions(rdps)
+      setActiveTransfers(transfers)
+    })()
+
+    const unsubs = [
+      window.havenApi.onStoreUpdated((snap) => setSnapshot(snap)),
+      window.havenApi.onTerminalState((info) => {
+        setTerminalSessions((prev) => {
+          const idx = prev.findIndex((s) => s.sessionId === info.sessionId)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = info
+            return copy
+          }
+          return [...prev, info]
+        })
+      }),
+      window.havenApi.onTerminalClosed(({ sessionId }) => {
+        setTerminalSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
+        setActiveTerminalId((cur) => (cur === sessionId ? null : cur))
+      }),
+      window.havenApi.onHostKeyPrompt((prompt) => setHostKeyPrompt(prompt)),
+      window.havenApi.onPasswordPrompt((prompt) => setPasswordPrompt(prompt)),
+      window.havenApi.onTransferUpdate((task) => {
+        setActiveTransfers((prev) => {
+          if (task.status === 'running' || task.status === 'queued') {
+            const idx = prev.findIndex((t) => t.id === task.id)
+            if (idx >= 0) {
+              const copy = [...prev]
+              copy[idx] = task
+              return copy
+            }
+            return [task, ...prev]
+          }
+          return prev.filter((t) => t.id !== task.id)
+        })
+      }),
+      window.havenApi.onVncState((info) => {
+        setVncSessions((prev) => {
+          const idx = prev.findIndex((s) => s.sessionId === info.sessionId)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = info
+            return copy
+          }
+          return [...prev, info]
+        })
+      }),
+      window.havenApi.onVncClosed(({ sessionId }) => {
+        setVncSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
+        setActiveVncId((cur) => (cur === sessionId ? null : cur))
+      }),
+      window.havenApi.onRdpState((info) => {
+        setRdpSessions((prev) => {
+          const idx = prev.findIndex((s) => s.sessionId === info.sessionId)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = info
+            return copy
+          }
+          return [...prev, info]
+        })
+      }),
+      window.havenApi.onRdpClosed(({ sessionId }) => {
+        setRdpSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
+      }),
+      window.havenApi.onTrayLock(() => {
+        if (snapshotRef.current.settings.appLockEnabled) {
+          setIsLocked(true)
+        }
+      })
+    ]
+
+    const onGlobalKey = (e: KeyboardEvent): void => {
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
+        e.preventDefault()
+        setCommandPaletteOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onGlobalKey)
+
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onMqChange = (e: MediaQueryListEvent): void => setSystemDark(e.matches)
+    mq.addEventListener('change', onMqChange)
+
+    return () => {
+      mounted = false
+      window.removeEventListener('keydown', onGlobalKey)
+      mq.removeEventListener('change', onMqChange)
+      for (const fn of unsubs) fn()
+    }
+  }, [])
+
+  // Theme application
+  const resolvedTheme: 'dark' | 'light' = useMemo(() => {
+    if (snapshot.settings.theme === 'DARK') return 'dark'
+    if (snapshot.settings.theme === 'LIGHT') return 'light'
+    return systemDark ? 'dark' : 'light'
+  }, [snapshot.settings.theme, systemDark])
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', resolvedTheme)
+  }, [resolvedTheme])
+
+  // Idle auto-lock timer
+  useEffect(() => {
+    if (!snapshot.settings.appLockEnabled) return
+    const markActive = (): void => {
+      lastActivityRef.current = Date.now()
+    }
+    window.addEventListener('mousemove', markActive)
+    window.addEventListener('keydown', markActive)
+    window.addEventListener('mousedown', markActive)
+
+    const timer = window.setInterval(() => {
+      const limit = timeoutToMs(snapshot.settings.appLockTimeout)
+      if (!isLocked && Number.isFinite(limit) && Date.now() - lastActivityRef.current >= limit) {
+        setIsLocked(true)
+      }
+    }, 3000)
+
+    return () => {
+      window.removeEventListener('mousemove', markActive)
+      window.removeEventListener('keydown', markActive)
+      window.removeEventListener('mousedown', markActive)
+      window.clearInterval(timer)
+    }
+  }, [snapshot.settings.appLockEnabled, snapshot.settings.appLockTimeout, isLocked])
+
+  const t = useMemo(() => getTranslations(snapshot.settings.languageMode), [snapshot.settings.languageMode])
+
+  const updateSettings = useCallback(async (patch: Partial<AppSettings>) => {
+    const snap = await window.havenApi.updateSettings(patch)
+    setSnapshot(snap)
+  }, [])
+
+  const openTerminalForProfile = useCallback(
+    async (profileId: string) => {
+      setActiveScreen('terminal')
+      try {
+        const info = await window.havenApi.openTerminal(profileId, 110, 32)
+        setActiveTerminalId(info.sessionId)
+        if (info.status === 'error' && info.errorMessage) {
+          pushToast(info.errorMessage, 'error')
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast]
+  )
+
+  const closeTerminalSession = useCallback(async (sessionId: string) => {
+    await window.havenApi.closeTerminal(sessionId)
+  }, [])
+
+  const reconnectTerminalSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const info = await window.havenApi.reconnectTerminal(sessionId)
+        setActiveTerminalId(info.sessionId)
+        if (info.status === 'error' && info.errorMessage) {
+          pushToast(info.errorMessage, 'error')
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast]
+  )
+
+  const cancelTerminalReconnect = useCallback(async (sessionId: string) => {
+    await window.havenApi.cancelTerminalReconnect(sessionId)
+  }, [])
+
+  const openSftpForProfile = useCallback((profileId: string) => {
+    setActiveSftpProfileId(profileId)
+    setActiveScreen('sftp')
+  }, [])
+
+  const openVncForProfile = useCallback(
+    async (profileId: string) => {
+      setActiveScreen('desktop')
+      try {
+        const info = await window.havenApi.vncOpen(profileId)
+        setActiveVncId(info.sessionId)
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast]
+  )
+
+  const closeVncSession = useCallback(async (sessionId: string) => {
+    await window.havenApi.vncClose(sessionId)
+  }, [])
+
+  const launchRdpForProfile = useCallback(
+    async (profileId: string) => {
+      setActiveScreen('desktop')
+      try {
+        const info = await window.havenApi.rdpLaunch(profileId)
+        pushToast(`${info.label} — ${t.rdpRunning}`)
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast, t.rdpRunning]
+  )
+
+  const closeRdpSession = useCallback(async (sessionId: string) => {
+    await window.havenApi.rdpClose(sessionId)
+  }, [])
+
+  const connectProfileDefault = useCallback(
+    async (profile: ConnectionProfile) => {
+      if (profile.connectionType === 'SSH') {
+        await openTerminalForProfile(profile.id)
+      } else if (profile.connectionType === 'SMB') {
+        openSftpForProfile(profile.id)
+      } else if (profile.connectionType === 'VNC') {
+        await openVncForProfile(profile.id)
+      } else if (profile.connectionType === 'RDP') {
+        await launchRdpForProfile(profile.id)
+      }
+    },
+    [openTerminalForProfile, openSftpForProfile, openVncForProfile, launchRdpForProfile]
+  )
+
+  useEffect(() => {
+    return window.havenApi.onTrayQuickConnect((profileId) => {
+      const target = snapshotRef.current.profiles.find((p) => p.id === profileId)
+      if (target) void connectProfileDefault(target)
+    })
+  }, [connectProfileDefault])
+
+  const respondHostKey = useCallback(
+    async (accepted: boolean) => {
+      if (!hostKeyPrompt) return
+      const reqId = hostKeyPrompt.requestId
+      setHostKeyPrompt(null)
+      await window.havenApi.respondHostKey(reqId, accepted)
+    },
+    [hostKeyPrompt]
+  )
+
+  const respondPassword = useCallback(
+    async (password: string | null) => {
+      if (!passwordPrompt) return
+      const reqId = passwordPrompt.requestId
+      setPasswordPrompt(null)
+      await window.havenApi.respondPassword(reqId, password)
+    },
+    [passwordPrompt]
+  )
+
+  const lockApp = useCallback(() => {
+    if (snapshot.settings.appLockEnabled) {
+      setIsLocked(true)
+    }
+  }, [snapshot.settings.appLockEnabled])
+
+  const unlockApp = useCallback(async (password: string) => {
+    const ok = await window.havenApi.verifyAppLockPassword(password)
+    if (ok) {
+      lastActivityRef.current = Date.now()
+      setIsLocked(false)
+    }
+    return ok
+  }, [])
+
+  const openFloatingPreview = useCallback(
+    async (
+      profileId: string,
+      target: PreviewSiblingItem,
+      siblings: PreviewSiblingItem[]
+    ) => {
+      await window.havenApi.openPreviewWindow({
+        profileId,
+        target,
+        siblings: siblings.length > 0 ? siblings : [target]
+      })
+    },
+    []
+  )
+
+  const value: AppContextValue = {
+    snapshot,
+    t,
+    resolvedTheme,
+    activeScreen,
+    setActiveScreen,
+    toasts,
+    pushToast,
+    terminalSessions,
+    activeTerminalId,
+    setActiveTerminalId,
+    openTerminalForProfile,
+    closeTerminalSession,
+    reconnectTerminalSession,
+    cancelTerminalReconnect,
+    activeSftpProfileId,
+    openSftpForProfile,
+    activeTransfers,
+    vncSessions,
+    activeVncId,
+    setActiveVncId,
+    openVncForProfile,
+    closeVncSession,
+    rdpSessions,
+    launchRdpForProfile,
+    closeRdpSession,
+    hostKeyPrompt,
+    passwordPrompt,
+    respondHostKey,
+    respondPassword,
+    isLocked,
+    lockApp,
+    unlockApp,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    openFloatingPreview,
+    setSnapshot,
+    refreshSnapshot,
+    updateSettings,
+    connectProfileDefault
+  }
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+}
+
+export function useApp(): AppContextValue {
+  const ctx = useContext(AppContext)
+  if (!ctx) throw new Error('useApp must be used within AppProvider')
+  return ctx
+}

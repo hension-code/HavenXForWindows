@@ -1,0 +1,725 @@
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  shell,
+  Tray
+} from 'electron'
+import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { homedir } from 'os'
+import { basename, join, posix as posixPath } from 'path'
+import { getTranslations } from '@shared/i18n'
+import type {
+  AppSettings,
+  ConnectionProfile,
+  PortForwardRule,
+  PreviewOpenPayload,
+  SnippetRecord
+} from '@shared/types'
+import { RdpLauncherManager } from './desktop/rdpLauncher'
+import { VncBridgeManager } from './desktop/vncBridge'
+import { discoverLanHosts } from './network/discovery'
+import { guessMimeType, LocalMediaPreviewServer } from './sftp/mediaServer'
+import { SftpManager } from './sftp/sftpManager'
+import { SmbManager } from './smb/smbManager'
+import {
+  generateSshKeyPair,
+  importSshPrivateKey,
+  type GenerateKeyAlgorithm
+} from './ssh/keyService'
+import { importSshConfigIntoStore } from './ssh/sshConfigParser'
+import { SshManager } from './ssh/sshManager'
+import { exportHavenBackup, importHavenBackup } from './storage/backup'
+import { HavenStore } from './storage/store'
+
+let mainWindow: BrowserWindow | null = null
+let previewWindow: BrowserWindow | null = null
+let latestPreviewPayload: PreviewOpenPayload | null = null
+let tray: Tray | null = null
+let isQuitting = false
+let store: HavenStore
+let sshManager: SshManager
+let sftpManager: SftpManager
+let smbManager: SmbManager
+let mediaServer: LocalMediaPreviewServer
+let vncManager: VncBridgeManager
+let rdpManager: RdpLauncherManager
+
+function getFileBackend(profileId: string): SftpManager | SmbManager {
+  const profile = store.getProfile(profileId)
+  return profile?.connectionType === 'SMB' ? smbManager : sftpManager
+}
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
+  }
+}
+
+function resolveAppIcon(): Electron.NativeImage | undefined {
+  const candidates = [
+    join(app.getAppPath(), 'build', 'icon.png'),
+    join(process.resourcesPath, 'build', 'icon.png'),
+    join(__dirname, '../../build/icon.png')
+  ]
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      try {
+        const img = nativeImage.createFromBuffer(readFileSync(p))
+        if (!img.isEmpty()) return img
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  return undefined
+}
+
+function showAndFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function rebuildTrayMenu(): void {
+  if (!tray || !store) return
+  const profiles = store
+    .getProfiles()
+    .sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0))
+    .slice(0, 8)
+  const settings = store.getSettings()
+  const t = getTranslations(settings.languageMode, app.getLocale())
+
+  const quickConnectItems: Electron.MenuItemConstructorOptions[] =
+    profiles.length > 0
+      ? profiles.map((p) => ({
+          label: `[${p.connectionType}] ${p.label} (${p.host})`,
+          click: () => {
+            showAndFocusWindow()
+            sendToRenderer('tray:quick-connect', p.id)
+          }
+        }))
+      : [{ label: t.trayNoConnections, enabled: false }]
+
+  const menuTemplate: Electron.MenuItemConstructorOptions[] = [
+    { label: t.trayShow, click: () => showAndFocusWindow() },
+    { type: 'separator' },
+    { label: t.trayQuickConnect, submenu: quickConnectItems },
+    ...(settings.appLockEnabled
+      ? [
+          { type: 'separator' as const },
+          {
+            label: t.trayLock,
+            click: () => sendToRenderer('tray:lock', undefined)
+          }
+        ]
+      : []),
+    { type: 'separator' },
+    {
+      label: t.trayQuit,
+      click: () => {
+        isQuitting = true
+        app.quit()
+      }
+    }
+  ]
+
+  tray.setContextMenu(Menu.buildFromTemplate(menuTemplate))
+}
+
+function createTray(): void {
+  const icon = resolveAppIcon()
+  const trayIcon = icon ? icon.resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
+  tray = new Tray(trayIcon)
+  tray.setToolTip('HavenX — SSH / Mosh / ET / SFTP / SMB / VNC / RDP')
+  tray.on('click', () => showAndFocusWindow())
+  tray.on('double-click', () => showAndFocusWindow())
+  rebuildTrayMenu()
+}
+
+function openOrUpdatePreviewWindow(payload: PreviewOpenPayload): void {
+  latestPreviewPayload = payload
+  const isAudio = payload.target.kind === 'audio'
+
+  if (previewWindow && !previewWindow.isDestroyed()) {
+    if (previewWindow.isMinimized()) previewWindow.restore()
+    previewWindow.show()
+    previewWindow.focus()
+    previewWindow.webContents.send('preview:load', payload)
+    return
+  }
+
+  previewWindow = new BrowserWindow({
+    width: isAudio ? 420 : 1080,
+    height: isAudio ? 240 : 720,
+    minWidth: 340,
+    minHeight: 220,
+    frame: false,
+    title: payload.target.name,
+    backgroundColor: '#0e121c',
+    icon: resolveAppIcon(),
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  })
+
+  previewWindow.once('ready-to-show', () => {
+    previewWindow?.show()
+  })
+
+  previewWindow.on('enter-full-screen', () => {
+    if (previewWindow && !previewWindow.isDestroyed()) {
+      previewWindow.webContents.send('preview:fullscreen-changed', true)
+    }
+  })
+  previewWindow.on('leave-full-screen', () => {
+    if (previewWindow && !previewWindow.isDestroyed()) {
+      previewWindow.webContents.send('preview:fullscreen-changed', false)
+    }
+  })
+
+  previewWindow.on('closed', () => {
+    previewWindow = null
+  })
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl) {
+    void previewWindow.loadURL(`${devUrl}#preview`)
+  } else {
+    void previewWindow.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'preview' })
+  }
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1320,
+    height: 840,
+    minWidth: 960,
+    minHeight: 620,
+    frame: false,
+    title: 'HavenX',
+    backgroundColor: '#131722',
+    icon: resolveAppIcon(),
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  })
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show()
+  })
+
+  mainWindow.on('maximize', () => sendToRenderer('window:maximized-changed', true))
+  mainWindow.on('unmaximize', () => sendToRenderer('window:maximized-changed', false))
+
+  mainWindow.on('close', (ev) => {
+    if (!isQuitting && tray && store?.getSettings().minimizeToTray) {
+      ev.preventDefault()
+      mainWindow?.hide()
+    }
+  })
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://')) {
+      void shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl)
+  } else {
+    void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+}
+
+function registerIpcHandlers(): void {
+  // Window
+  ipcMain.handle('window:minimize', () => mainWindow?.minimize())
+  ipcMain.handle('window:maximize-toggle', () => {
+    if (!mainWindow) return false
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize()
+      return false
+    }
+    mainWindow.maximize()
+    return true
+  })
+  ipcMain.handle('window:close', () => mainWindow?.close())
+  ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false)
+
+  // Store & CRUD
+  ipcMain.handle('store:snapshot', () => store.getSnapshot())
+  ipcMain.handle('store:save-profile', (_e, profile: ConnectionProfile) => {
+    store.saveProfile(profile)
+    rebuildTrayMenu()
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:delete-profile', (_e, id: string) => {
+    store.deleteProfile(id)
+    rebuildTrayMenu()
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:reorder-profile', (_e, id: string, direction: 'up' | 'down') => {
+    store.reorderProfile(id, direction)
+    rebuildTrayMenu()
+    return store.getSnapshot()
+  })
+  ipcMain.handle('network:discover-lan', () => discoverLanHosts())
+  ipcMain.handle('ssh:import-config', async (_e, useDefaultPath: boolean) => {
+    const defaultConfigPath = join(homedir(), '.ssh', 'config')
+    let targetPath: string | null = null
+    if (useDefaultPath && existsSync(defaultConfigPath)) {
+      targetPath = defaultConfigPath
+    } else if (mainWindow) {
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: 'Select OpenSSH Config File',
+        defaultPath: join(homedir(), '.ssh'),
+        properties: ['openFile']
+      })
+      if (!res.canceled && res.filePaths.length > 0) {
+        targetPath = res.filePaths[0]
+      }
+    }
+    if (!targetPath || !existsSync(targetPath)) {
+      return { cancelled: true, importedCount: 0, skippedCount: 0 }
+    }
+    const content = readFileSync(targetPath, 'utf-8')
+    const result = importSshConfigIntoStore(store, content)
+    rebuildTrayMenu()
+    sendToRenderer('store:updated', store.getSnapshot())
+    return { cancelled: false, ...result }
+  })
+  ipcMain.handle('store:clear-connection-logs', () => {
+    store.clearConnectionLogs()
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:save-forward', (_e, rule: PortForwardRule) => {
+    store.savePortForward(rule)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:delete-forward', (_e, id: string) => {
+    store.deletePortForward(id)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:save-snippet', (_e, snippet: SnippetRecord) => {
+    store.saveSnippet(snippet)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:delete-snippet', (_e, id: string) => {
+    store.deleteSnippet(id)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:delete-known-host', (_e, hostname: string, port: number) => {
+    store.deleteKnownHost(hostname, port)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:update-settings', (_e, patch: Partial<AppSettings>) => {
+    store.updateSettings(patch)
+    rebuildTrayMenu()
+    const snap = store.getSnapshot()
+    if (previewWindow && !previewWindow.isDestroyed()) {
+      previewWindow.webContents.send('store:updated', snap)
+    }
+    return snap
+  })
+  ipcMain.handle('store:set-app-lock', (_e, password: string | null) => {
+    store.setAppLockPassword(password)
+    rebuildTrayMenu()
+    return store.getSnapshot()
+  })
+  ipcMain.handle('store:verify-app-lock', (_e, password: string) =>
+    store.verifyAppLockPassword(password)
+  )
+  ipcMain.handle('store:clear-transfer-history', () => {
+    store.clearTransferHistory()
+    return store.getSnapshot()
+  })
+
+  // SSH Keys
+  ipcMain.handle('keys:generate', (_e, label: string, algorithm: GenerateKeyAlgorithm) => {
+    const key = generateSshKeyPair(label, algorithm)
+    const pub = store.saveKey(key)
+    sendToRenderer('store:updated', store.getSnapshot())
+    return pub
+  })
+  ipcMain.handle('keys:import-file', async (_e, label: string, passphrase?: string) => {
+    if (!mainWindow) return null
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import SSH Private Key',
+      properties: ['openFile'],
+      filters: [
+        { name: 'SSH Private Keys', extensions: ['pem', 'key', 'id_rsa', 'id_ed25519', 'ppk', '*'] }
+      ]
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    const filePath = res.filePaths[0]
+    const raw = readFileSync(filePath)
+    const key = importSshPrivateKey(label || basename(filePath), raw, passphrase)
+    const pub = store.saveKey(key)
+    sendToRenderer('store:updated', store.getSnapshot())
+    return pub
+  })
+  ipcMain.handle('keys:import-text', (_e, label: string, content: string, passphrase?: string) => {
+    const key = importSshPrivateKey(label, content, passphrase)
+    const pub = store.saveKey(key)
+    sendToRenderer('store:updated', store.getSnapshot())
+    return pub
+  })
+  ipcMain.handle('keys:delete', (_e, id: string) => {
+    store.deleteKey(id)
+    return store.getSnapshot()
+  })
+  ipcMain.handle('keys:deploy', (_e, profileId: string, keyId: string) =>
+    sshManager.deployPublicKey(profileId, keyId)
+  )
+
+  // Backup (HAVEN_BACKUP_V1)
+  ipcMain.handle('backup:export', async (_e, password: string) => {
+    if (!mainWindow) return { saved: false }
+    const defaultName = `havenx-backup-${new Date().toISOString().slice(0, 10)}.haven`
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export HavenX Encrypted Backup',
+      defaultPath: defaultName,
+      filters: [{ name: 'Haven Backup', extensions: ['haven', 'bin'] }]
+    })
+    if (res.canceled || !res.filePath) return { saved: false }
+    const encrypted = exportHavenBackup(store, password)
+    writeFileSync(res.filePath, encrypted)
+    return { saved: true, filePath: res.filePath }
+  })
+  ipcMain.handle('backup:import', async (_e, password: string) => {
+    if (!mainWindow) return { cancelled: true }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import HavenX Encrypted Backup',
+      properties: ['openFile'],
+      filters: [{ name: 'Haven Backup', extensions: ['haven', 'bin', '*'] }]
+    })
+    if (res.canceled || res.filePaths.length === 0) return { cancelled: true }
+    const raw = readFileSync(res.filePaths[0])
+    const result = importHavenBackup(store, raw, password)
+    sendToRenderer('store:updated', store.getSnapshot())
+    return { cancelled: false, result }
+  })
+
+  // SSH Terminal
+  ipcMain.handle('terminal:open', (_e, profileId: string, cols: number, rows: number) =>
+    sshManager.openTerminalSession(profileId, cols, rows)
+  )
+  ipcMain.on('terminal:write', (_e, sessionId: string, data: string) => {
+    sshManager.writeTerminal(sessionId, data)
+  })
+  ipcMain.on('terminal:resize', (_e, sessionId: string, cols: number, rows: number) => {
+    sshManager.resizeTerminal(sessionId, cols, rows)
+  })
+  ipcMain.handle('terminal:close', (_e, sessionId: string) => {
+    sshManager.closeTerminalSession(sessionId)
+  })
+  ipcMain.handle('terminal:reconnect', (_e, sessionId: string) =>
+    sshManager.reconnectTerminalSession(sessionId)
+  )
+  ipcMain.handle('terminal:cancel-reconnect', (_e, sessionId: string) => {
+    sshManager.cancelReconnect(sessionId)
+  })
+  ipcMain.handle('terminal:export-log', async (_e, defaultFileName: string, content: string) => {
+    if (!mainWindow) return { saved: false }
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Terminal Session Log',
+      defaultPath: defaultFileName,
+      filters: [{ name: 'Log Files', extensions: ['log', 'txt'] }]
+    })
+    if (res.canceled || !res.filePath) return { saved: false }
+    writeFileSync(res.filePath, content, 'utf-8')
+    return { saved: true, filePath: res.filePath }
+  })
+  ipcMain.handle('terminal:list', () => sshManager.getTerminalSessions())
+
+  // Prompts
+  ipcMain.handle('ssh:respond-host-key', (_e, requestId: string, accepted: boolean) => {
+    sshManager.resolveHostKey(requestId, accepted)
+  })
+  ipcMain.handle('ssh:respond-password', (_e, requestId: string, password: string | null) => {
+    sshManager.resolvePassword(requestId, password)
+  })
+
+  // SFTP & SMB Unified File Operations
+  ipcMain.handle('sftp:list', (_e, profileId: string, targetPath?: string) =>
+    getFileBackend(profileId).listDirectory(profileId, targetPath)
+  )
+  ipcMain.handle('sftp:disconnect', (_e, profileId: string) => {
+    getFileBackend(profileId).disconnect(profileId)
+  })
+  ipcMain.handle('sftp:mkdir', (_e, profileId: string, remotePath: string) =>
+    getFileBackend(profileId).createDirectory(profileId, remotePath)
+  )
+  ipcMain.handle('sftp:rename', (_e, profileId: string, oldPath: string, newPath: string) =>
+    getFileBackend(profileId).renamePath(profileId, oldPath, newPath)
+  )
+  ipcMain.handle('sftp:delete', (_e, profileId: string, remotePath: string, isDirectory: boolean) =>
+    getFileBackend(profileId).deletePath(profileId, remotePath, isDirectory)
+  )
+  ipcMain.handle('sftp:read-text', (_e, profileId: string, remotePath: string) =>
+    getFileBackend(profileId).readTextFile(profileId, remotePath)
+  )
+  ipcMain.handle('sftp:write-text', (_e, profileId: string, remotePath: string, content: string) =>
+    getFileBackend(profileId).writeTextFile(profileId, remotePath, content)
+  )
+  ipcMain.handle('sftp:read-image', async (_e, profileId: string, remotePath: string) => {
+    const buf = await getFileBackend(profileId).readFileBuffer(profileId, remotePath)
+    const mime = guessMimeType(remotePath)
+    return `data:${mime};base64,${buf.toString('base64')}`
+  })
+  ipcMain.handle('sftp:media-url', (_e, profileId: string, remotePath: string) =>
+    mediaServer.createStreamUrl(profileId, remotePath)
+  )
+  ipcMain.handle('sftp:revoke-media', (_e, token: string) => {
+    mediaServer.revokeToken(token)
+  })
+  ipcMain.handle('sftp:pick-upload', async (_e, profileId: string, remoteDir: string) => {
+    if (!mainWindow) return []
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Upload Files',
+      properties: ['openFile', 'multiSelections']
+    })
+    if (res.canceled || res.filePaths.length === 0) return []
+    const backend = getFileBackend(profileId)
+    const tasks = []
+    for (const filePath of res.filePaths) {
+      tasks.push(await backend.uploadFile(profileId, filePath, remoteDir))
+    }
+    sendToRenderer('store:updated', store.getSnapshot())
+    return tasks
+  })
+  ipcMain.handle(
+    'sftp:upload-paths',
+    async (_e, profileId: string, localPaths: string[], remoteDir: string) => {
+      const backend = getFileBackend(profileId)
+      const tasks = []
+      for (const filePath of localPaths) {
+        if (filePath) {
+          tasks.push(await backend.uploadFile(profileId, filePath, remoteDir))
+        }
+      }
+      sendToRenderer('store:updated', store.getSnapshot())
+      return tasks
+    }
+  )
+  ipcMain.handle('sftp:download-dialog', async (_e, profileId: string, remotePath: string) => {
+    if (!mainWindow) return null
+    const fileName = posixPath.basename(remotePath)
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Download File',
+      defaultPath: join(app.getPath('downloads'), fileName)
+    })
+    if (res.canceled || !res.filePath) return null
+    const task = await getFileBackend(profileId).downloadFile(profileId, remotePath, res.filePath)
+    sendToRenderer('store:updated', store.getSnapshot())
+    return task
+  })
+  ipcMain.handle('sftp:cancel-transfer', (_e, taskId: string) => {
+    sftpManager.cancelTransfer(taskId)
+    smbManager.cancelTransfer(taskId)
+  })
+  ipcMain.handle('sftp:active-transfers', () => [
+    ...sftpManager.getActiveTransfers(),
+    ...smbManager.getActiveTransfers()
+  ])
+
+  // VNC & RDP
+  ipcMain.handle('vnc:open', async (_e, profileId: string) => {
+    const profile = store.getProfile(profileId)
+    try {
+      const info = await vncManager.openVncSession(profileId)
+      if (profile) {
+        store.addConnectionLog({
+          profileId,
+          label: profile.label,
+          host: `${profile.host}:${info.port}`,
+          protocol: 'VNC',
+          status: 'connected'
+        })
+        sendToRenderer('store:updated', store.getSnapshot())
+      }
+      return info
+    } catch (err) {
+      if (profile) {
+        store.addConnectionLog({
+          profileId,
+          label: profile.label,
+          host: `${profile.host}:${profile.vncPort || 5900}`,
+          protocol: 'VNC',
+          status: 'failed',
+          message: err instanceof Error ? err.message : String(err)
+        })
+        sendToRenderer('store:updated', store.getSnapshot())
+      }
+      throw err
+    }
+  })
+  ipcMain.handle('vnc:close', (_e, sessionId: string) => vncManager.closeVncSession(sessionId))
+  ipcMain.handle('vnc:list', () => vncManager.getSessions())
+
+  ipcMain.handle('rdp:launch', async (_e, profileId: string) => {
+    const profile = store.getProfile(profileId)
+    try {
+      const info = await rdpManager.launchRdpSession(profileId)
+      if (profile) {
+        store.addConnectionLog({
+          profileId,
+          label: profile.label,
+          host: `${profile.host}:${info.targetPort}`,
+          protocol: 'RDP',
+          status: 'connected'
+        })
+        sendToRenderer('store:updated', store.getSnapshot())
+      }
+      return info
+    } catch (err) {
+      if (profile) {
+        store.addConnectionLog({
+          profileId,
+          label: profile.label,
+          host: `${profile.host}:${profile.rdpPort || 3389}`,
+          protocol: 'RDP',
+          status: 'failed',
+          message: err instanceof Error ? err.message : String(err)
+        })
+        sendToRenderer('store:updated', store.getSnapshot())
+      }
+      throw err
+    }
+  })
+  ipcMain.handle('rdp:relaunch', (_e, sessionId: string) => rdpManager.relaunchMstsc(sessionId))
+  ipcMain.handle('rdp:close', (_e, sessionId: string) => rdpManager.closeRdpSession(sessionId))
+  ipcMain.handle('rdp:list', () => rdpManager.getSessions())
+
+  // Standalone Preview Window
+  ipcMain.handle('preview:open', (_e, payload: PreviewOpenPayload) => {
+    openOrUpdatePreviewWindow(payload)
+  })
+  ipcMain.handle('preview:get-initial', () => latestPreviewPayload)
+  ipcMain.handle('preview:minimize', () => previewWindow?.minimize())
+  ipcMain.handle('preview:fullscreen-toggle', () => {
+    if (!previewWindow || previewWindow.isDestroyed()) return false
+    const next = !previewWindow.isFullScreen()
+    previewWindow.setFullScreen(next)
+    return next
+  })
+  ipcMain.handle('preview:pin-toggle', () => {
+    if (!previewWindow || previewWindow.isDestroyed()) return false
+    const next = !previewWindow.isAlwaysOnTop()
+    previewWindow.setAlwaysOnTop(next)
+    return next
+  })
+  ipcMain.handle('preview:close', () => {
+    if (previewWindow && !previewWindow.isDestroyed()) {
+      previewWindow.close()
+    }
+  })
+
+  // Utilities
+  ipcMain.handle('util:open-external', (_e, url: string) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      return shell.openExternal(url)
+    }
+    return Promise.resolve()
+  })
+  ipcMain.handle('util:show-in-folder', (_e, filePath: string) => {
+    shell.showItemInFolder(filePath)
+  })
+  ipcMain.handle('util:notify', (_e, title: string, body: string) => {
+    if (Notification.isSupported()) {
+      new Notification({ title, body }).show()
+    }
+  })
+}
+
+function wireDomainEvents(): void {
+  sshManager.on('terminal-data', (payload) => sendToRenderer('terminal:data', payload))
+  sshManager.on('terminal-state', (info) => sendToRenderer('terminal:state', info))
+  sshManager.on('terminal-closed', (payload) => sendToRenderer('terminal:closed', payload))
+  sshManager.on('host-key-prompt', (prompt) => sendToRenderer('ssh:host-key-prompt', prompt))
+  sshManager.on('password-prompt', (prompt) => sendToRenderer('ssh:password-prompt', prompt))
+  sshManager.on('store-updated', () => sendToRenderer('store:updated', store.getSnapshot()))
+
+  sftpManager.on('transfer-update', (task) => sendToRenderer('sftp:transfer-update', task))
+  smbManager.on('transfer-update', (task) => sendToRenderer('sftp:transfer-update', task))
+  vncManager.on('vnc-state', (info) => sendToRenderer('vnc:state', info))
+  vncManager.on('vnc-closed', (payload) => sendToRenderer('vnc:closed', payload))
+  rdpManager.on('rdp-state', (info) => sendToRenderer('rdp:state', info))
+  rdpManager.on('rdp-closed', (payload) => sendToRenderer('rdp:closed', payload))
+}
+
+app.setAppUserModelId('com.hension.havenx.windows')
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    showAndFocusWindow()
+  })
+
+  app.whenReady().then(() => {
+    store = new HavenStore()
+    sshManager = new SshManager(store)
+    sftpManager = new SftpManager(store, sshManager)
+    smbManager = new SmbManager(store, sshManager)
+    mediaServer = new LocalMediaPreviewServer({
+      statFile: (profileId, remotePath) => getFileBackend(profileId).statFile(profileId, remotePath),
+      createRangeReadStream: (profileId, remotePath, start, end) =>
+        getFileBackend(profileId).createRangeReadStream(profileId, remotePath, start, end)
+    })
+    vncManager = new VncBridgeManager(store, sshManager)
+    rdpManager = new RdpLauncherManager(store, sshManager)
+
+    registerIpcHandlers()
+    wireDomainEvents()
+    createTray()
+    createWindow()
+
+    app.on('activate', () => {
+      showAndFocusWindow()
+    })
+  })
+}
+
+app.on('before-quit', () => {
+  isQuitting = true
+  if (previewWindow && !previewWindow.isDestroyed()) {
+    previewWindow.destroy()
+    previewWindow = null
+  }
+  tray?.destroy()
+  tray = null
+  rdpManager?.disposeAll()
+  vncManager?.disposeAll()
+  mediaServer?.dispose()
+  smbManager?.disposeAll()
+  sftpManager?.disposeAll()
+  sshManager?.disposeAll()
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin' && (!tray || !store?.getSettings().minimizeToTray)) {
+    app.quit()
+  }
+})

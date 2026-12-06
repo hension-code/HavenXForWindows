@@ -1,0 +1,611 @@
+import React, { useState } from 'react'
+import { Download, Lock, Plus, Shield, Trash2, Upload } from 'lucide-react'
+import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
+import type {
+  LanguageMode,
+  LockTimeout,
+  SessionManagerType,
+  TerminalColorSchemeId,
+  TerminalFontId,
+  ThemeMode
+} from '@shared/types'
+import { useApp } from '../context/AppContext'
+
+export const SettingsPage: React.FC = () => {
+  const { snapshot, setSnapshot, t, pushToast, updateSettings, lockApp } = useApp()
+  const [tab, setTab] = useState<'general' | 'terminal' | 'security'>('general')
+
+  // Snippet editor
+  const [snName, setSnName] = useState('')
+  const [snCmd, setSnCmd] = useState('')
+  const [snAutoReturn, setSnAutoReturn] = useState(true)
+
+  // Backup password modal
+  const [backupMode, setBackupMode] = useState<'export' | 'import' | null>(null)
+  const [backupPwd, setBackupPwd] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
+
+  // App lock password prompt
+  const [lockModalOpen, setLockModalOpen] = useState(false)
+  const [newLockPwd, setNewLockPwd] = useState('')
+
+  const s = snapshot.settings
+
+  const handleAddSnippet = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!snName.trim() || !snCmd.trim()) return
+    const snap = await window.havenApi.saveSnippet({
+      id: crypto.randomUUID(),
+      name: snName.trim(),
+      command: snCmd,
+      autoReturn: snAutoReturn,
+      sortOrder: snapshot.snippets.length
+    })
+    setSnapshot(snap)
+    setSnName('')
+    setSnCmd('')
+  }
+
+  const handleBackupSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!backupMode || !backupPwd) return
+    setBackupBusy(true)
+    try {
+      if (backupMode === 'export') {
+        const res = await window.havenApi.exportBackup(backupPwd)
+        if (res.saved) pushToast(t.backupExportSuccess)
+      } else {
+        const res = await window.havenApi.importBackup(backupPwd)
+        if (!res.cancelled && res.result) {
+          pushToast(`${t.backupImportSuccess}${res.result.count}`)
+          if (res.result.errors.length > 0) {
+            pushToast(res.result.errors.join('; '), 'warning')
+          }
+        }
+      }
+      setBackupMode(null)
+      setBackupPwd('')
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  const handleSetLock = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!newLockPwd.trim()) return
+    const snap = await window.havenApi.setAppLockPassword(newLockPwd)
+    setSnapshot(snap)
+    setNewLockPwd('')
+    setLockModalOpen(false)
+  }
+
+  return (
+    <div className="page-container">
+      <div className="page-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+          <h1 className="page-title">{t.settingsTitle}</h1>
+          <div className="chip-bar">
+            <button
+              className={`chip ${tab === 'general' ? 'active' : ''}`}
+              onClick={() => setTab('general')}
+            >
+              {t.tabGeneral}
+            </button>
+            <button
+              className={`chip ${tab === 'terminal' ? 'active' : ''}`}
+              onClick={() => setTab('terminal')}
+            >
+              {t.tabTerminal}
+            </button>
+            <button
+              className={`chip ${tab === 'security' ? 'active' : ''}`}
+              onClick={() => setTab('security')}
+            >
+              {t.tabSecurity}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="page-scroll">
+        <div style={{ maxWidth: 820, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {tab === 'general' && (
+            <>
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label">{t.theme}</label>
+                    <select
+                      className="select"
+                      value={s.theme}
+                      onChange={(e) => void updateSettings({ theme: e.target.value as ThemeMode })}
+                    >
+                      <option value="SYSTEM">{t.themeSystem}</option>
+                      <option value="DARK">{t.themeDark}</option>
+                      <option value="LIGHT">{t.themeLight}</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">{t.language}</label>
+                    <select
+                      className="select"
+                      value={s.languageMode}
+                      onChange={(e) =>
+                        void updateSettings({ languageMode: e.target.value as LanguageMode })
+                      }
+                    >
+                      <option value="SYSTEM">{t.langSystem}</option>
+                      <option value="CHINESE_SIMPLIFIED">简体中文</option>
+                      <option value="ENGLISH">English</option>
+                    </select>
+                  </div>
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={s.minimizeToTray}
+                    onChange={(e) => void updateSettings({ minimizeToTray: e.target.checked })}
+                  />
+                  <span>{t.minimizeToTray}</span>
+                </label>
+              </div>
+
+              <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 12, color: 'var(--text-muted)' }}>
+                <Shield size={18} color="var(--primary)" />
+                <span>{t.privacyNote}</span>
+              </div>
+            </>
+          )}
+
+          {tab === 'terminal' && (
+            <>
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="form-row-3">
+                  <div className="form-group">
+                    <label className="form-label">{t.terminalFont}</label>
+                    <select
+                      className="select"
+                      value={s.terminalFont}
+                      onChange={(e) =>
+                        void updateSettings({ terminalFont: e.target.value as TerminalFontId })
+                      }
+                    >
+                      {Object.entries(TERMINAL_FONT_FAMILIES).map(([id, meta]) => (
+                        <option key={id} value={id}>
+                          {meta.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">
+                      {t.terminalFontSize} ({s.terminalFontSize}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={10}
+                      max={28}
+                      value={s.terminalFontSize}
+                      onChange={(e) =>
+                        void updateSettings({ terminalFontSize: Number(e.target.value) })
+                      }
+                      style={{ accentColor: 'var(--primary)', marginTop: 8 }}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">{t.defaultSessionManager}</label>
+                    <select
+                      className="select"
+                      value={s.sessionManager}
+                      onChange={(e) =>
+                        void updateSettings({
+                          sessionManager: e.target.value as SessionManagerType
+                        })
+                      }
+                    >
+                      <option value="NONE">{t.none}</option>
+                      <option value="TMUX">tmux</option>
+                      <option value="ZELLIJ">zellij</option>
+                      <option value="SCREEN">screen</option>
+                      <option value="BYOBU">byobu</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* 6 Terminal Color Schemes */}
+                <div className="form-group">
+                  <label className="form-label">{t.terminalScheme}</label>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+                    {Object.values(TERMINAL_COLOR_SCHEMES).map((scheme) => {
+                      const active = s.terminalColorScheme === scheme.id
+                      return (
+                        <button
+                          key={scheme.id}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({
+                              terminalColorScheme: scheme.id as TerminalColorSchemeId
+                            })
+                          }
+                          style={{
+                            background: scheme.background,
+                            color: scheme.foreground,
+                            border: active
+                              ? '2px solid var(--primary)'
+                              : '1px solid var(--outline)',
+                            borderRadius: 10,
+                            padding: '10px 12px',
+                            textAlign: 'left',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>{scheme.label}</div>
+                          <div className="mono" style={{ fontSize: 11, opacity: 0.85, marginTop: 4 }}>
+                            user@haven:~$ ls -la
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={s.autoReconnect}
+                    onChange={(e) => void updateSettings({ autoReconnect: e.target.checked })}
+                  />
+                  <span>{t.autoReconnect}</span>
+                </label>
+              </div>
+
+              {/* Snippets Manager */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <strong>{t.manageSnippets}</strong>
+                <form onSubmit={(e) => void handleAddSnippet(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="form-row">
+                    <input
+                      className="input"
+                      placeholder={t.snippetName}
+                      value={snName}
+                      onChange={(e) => setSnName(e.target.value)}
+                    />
+                    <input
+                      className="input mono"
+                      placeholder={t.snippetCommand}
+                      value={snCmd}
+                      onChange={(e) => setSnCmd(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={snAutoReturn}
+                        onChange={(e) => setSnAutoReturn(e.target.checked)}
+                      />
+                      <span>{t.snippetAutoReturn}</span>
+                    </label>
+                    <button type="submit" className="btn btn-primary btn-sm">
+                      <Plus size={14} />
+                      {t.addSnippet}
+                    </button>
+                  </div>
+                </form>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {snapshot.snippets.map((sn) => (
+                    <div
+                      key={sn.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--bg)'
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>{sn.name}</div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {sn.command}
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-ghost btn-icon"
+                        onClick={async () => {
+                          const snap = await window.havenApi.deleteSnippet(sn.id)
+                          setSnapshot(snap)
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === 'security' && (
+            <>
+              {/* App Lock */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Lock size={16} color="var(--primary)" />
+                      {t.appLockTitle}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                      {t.appLockDesc}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {s.appLockEnabled ? (
+                      <>
+                        <button className="btn btn-secondary btn-sm" onClick={lockApp}>
+                          {t.appLockNow}
+                        </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => setLockModalOpen(true)}
+                        >
+                          {t.appLockChangePassword}
+                        </button>
+                        <button
+                          className="btn btn-danger btn-sm"
+                          onClick={async () => {
+                            const snap = await window.havenApi.setAppLockPassword(null)
+                            setSnapshot(snap)
+                          }}
+                        >
+                          {t.appLockDisable}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => setLockModalOpen(true)}
+                      >
+                        {t.appLockSetPassword}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {s.appLockEnabled && (
+                  <div className="form-group" style={{ maxWidth: 260 }}>
+                    <label className="form-label">{t.appLockTimeout}</label>
+                    <select
+                      className="select"
+                      value={s.appLockTimeout}
+                      onChange={(e) =>
+                        void updateSettings({ appLockTimeout: e.target.value as LockTimeout })
+                      }
+                    >
+                      <option value="IMMEDIATE">{t.timeoutImmediate}</option>
+                      <option value="THIRTY_SECONDS">{t.timeout30s}</option>
+                      <option value="ONE_MINUTE">{t.timeout1m}</option>
+                      <option value="FIVE_MINUTES">{t.timeout5m}</option>
+                      <option value="NEVER">{t.timeoutNever}</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {/* Encrypted Backup (Android Compatible) */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontWeight: 600 }}>{t.backupTitle}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{t.backupDesc}</div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setBackupPwd('')
+                      setBackupMode('export')
+                    }}
+                  >
+                    <Download size={15} />
+                    {t.exportBackup}
+                  </button>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setBackupPwd('')
+                      setBackupMode('import')
+                    }}
+                  >
+                    <Upload size={15} />
+                    {t.importBackup}
+                  </button>
+                </div>
+              </div>
+
+              {/* Known Hosts */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <strong>
+                  {t.knownHostsTitle} ({snapshot.knownHosts.length})
+                </strong>
+                {snapshot.knownHosts.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{t.noKnownHosts}</div>
+                ) : (
+                  snapshot.knownHosts.map((h) => (
+                    <div
+                      key={`${h.hostname}:${h.port}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--bg)'
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {h.hostname}:{h.port}{' '}
+                          <span className="badge badge-muted">{h.keyType}</span>
+                        </div>
+                        <div
+                          className="mono"
+                          style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}
+                        >
+                          {h.fingerprint}
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-ghost btn-icon"
+                        onClick={async () => {
+                          const snap = await window.havenApi.deleteKnownHost(h.hostname, h.port)
+                          setSnapshot(snap)
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Connection Audit Logs */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>
+                    {t.connectionLogsTitle} ({snapshot.connectionLogs.length})
+                  </strong>
+                  {snapshot.connectionLogs.length > 0 && (
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      onClick={async () => {
+                        const snap = await window.havenApi.clearConnectionLogs()
+                        setSnapshot(snap)
+                      }}
+                    >
+                      {t.clearLogs}
+                    </button>
+                  )}
+                </div>
+                {snapshot.connectionLogs.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>
+                    {t.noConnectionLogs}
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflowY: 'auto' }}>
+                    {snapshot.connectionLogs.slice(0, 30).map((log) => (
+                      <div
+                        key={log.id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '7px 10px',
+                          borderRadius: 8,
+                          background: 'var(--bg)',
+                          fontSize: 12
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span
+                              className={`status-dot ${log.status === 'connected' ? 'connected' : 'error'}`}
+                            />
+                            <strong>{log.label}</strong>
+                            <span className="badge badge-muted">{log.protocol}</span>
+                            <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                              {log.host}
+                            </span>
+                          </div>
+                          {log.message && (
+                            <div style={{ color: 'var(--error)', fontSize: 11, marginTop: 2 }}>
+                              {log.message}
+                            </div>
+                          )}
+                        </div>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)', flexShrink: 0 }}>
+                          {new Date(log.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Backup Password Modal */}
+      {backupMode && (
+        <div className="modal-backdrop">
+          <form className="modal" style={{ maxWidth: 420 }} onSubmit={(e) => void handleBackupSubmit(e)}>
+            <div className="modal-header">
+              <span className="modal-title">
+                {backupMode === 'export' ? t.exportBackup : t.importBackup}
+              </span>
+            </div>
+            <div className="modal-body">
+              <label className="form-label">{t.backupPasswordPrompt}</label>
+              <input
+                className="input"
+                type="password"
+                required
+                autoFocus
+                value={backupPwd}
+                onChange={(e) => setBackupPwd(e.target.value)}
+              />
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setBackupMode(null)}
+              >
+                {t.cancel}
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={backupBusy}>
+                {backupBusy ? t.loading : t.confirm}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Set Lock Password Modal */}
+      {lockModalOpen && (
+        <div className="modal-backdrop">
+          <form className="modal" style={{ maxWidth: 400 }} onSubmit={(e) => void handleSetLock(e)}>
+            <div className="modal-header">
+              <span className="modal-title">{t.appLockSetPassword}</span>
+            </div>
+            <div className="modal-body">
+              <input
+                className="input"
+                type="password"
+                required
+                autoFocus
+                placeholder={t.password}
+                value={newLockPwd}
+                onChange={(e) => setNewLockPwd(e.target.value)}
+              />
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setLockModalOpen(false)}
+              >
+                {t.cancel}
+              </button>
+              <button type="submit" className="btn btn-primary">
+                {t.save}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  )
+}
