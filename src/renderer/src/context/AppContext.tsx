@@ -20,6 +20,8 @@ import {
   type RdpSessionInfo,
   type TerminalSessionInfo,
   type TransferTask,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
   type VncSessionInfo
 } from '@shared/types'
 
@@ -83,6 +85,14 @@ interface AppContextValue {
     siblings: PreviewSiblingItem[]
   ) => Promise<void>
 
+  // App version & Updater
+  appVersion: string
+  updateInfo: UpdateCheckResult | null
+  checkingUpdate: boolean
+  updateDownload: UpdateDownloadProgress | null
+  runUpdateCheck: (silent?: boolean) => Promise<void>
+  startUpdateDownload: () => Promise<void>
+
   // Store mutation helper
   setSnapshot: React.Dispatch<React.SetStateAction<HavenStoreSnapshot>>
   refreshSnapshot: () => Promise<void>
@@ -140,6 +150,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [passwordPrompt, setPasswordPrompt] = useState<PasswordPrompt | null>(null)
   const [isLocked, setIsLocked] = useState<boolean>(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
+  const [appVersion, setAppVersion] = useState<string>('1.3.0')
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false)
+  const [updateDownload, setUpdateDownload] = useState<UpdateDownloadProgress | null>(null)
   const lastActivityRef = useRef<number>(Date.now())
   const snapshotRef = useRef<HavenStoreSnapshot>(EMPTY_SNAPSHOT)
   snapshotRef.current = snapshot
@@ -162,14 +176,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     let mounted = true
     void (async () => {
-      const [snap, terms, vncs, rdps, transfers] = await Promise.all([
+      const [snap, terms, vncs, rdps, transfers, ver] = await Promise.all([
         window.havenApi.getSnapshot(),
         window.havenApi.listTerminals(),
         window.havenApi.vncList(),
         window.havenApi.rdpList(),
-        window.havenApi.sftpGetActiveTransfers()
+        window.havenApi.sftpGetActiveTransfers(),
+        window.havenApi.getAppVersion()
       ])
       if (!mounted) return
+      setAppVersion(ver)
       setSnapshot(snap)
       if (snap.settings.appLockEnabled) {
         setIsLocked(true)
@@ -178,6 +194,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setVncSessions(vncs)
       setRdpSessions(rdps)
       setActiveTransfers(transfers)
+      if (snap.settings.autoCheckUpdates) {
+        window.setTimeout(() => {
+          void window.havenApi
+            .checkForUpdates()
+            .then((res) => {
+              if (mounted) setUpdateInfo(res)
+            })
+            .catch(() => {
+              // 静默检查失败不打扰用户
+            })
+        }, 3500)
+      }
     })()
 
     const unsubs = [
@@ -246,6 +274,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (snapshotRef.current.settings.appLockEnabled) {
           setIsLocked(true)
         }
+      }),
+      window.havenApi.onUpdateDownloadProgress((progress) => {
+        setUpdateDownload(progress)
       })
     ]
 
@@ -462,6 +493,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     []
   )
 
+  const runUpdateCheck = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true)
+      try {
+        const res = await window.havenApi.checkForUpdates()
+        setUpdateInfo(res)
+        if (!silent) {
+          pushToast(res.hasUpdate ? `${t.newVersionAvailable}: v${res.latestVersion}` : t.upToDate)
+        }
+      } catch (err) {
+        if (!silent) {
+          pushToast(`${t.updateCheckFailed}${err instanceof Error ? err.message : String(err)}`, 'error')
+        }
+      } finally {
+        setCheckingUpdate(false)
+      }
+    },
+    [pushToast, t.newVersionAvailable, t.upToDate, t.updateCheckFailed]
+  )
+
+  const startUpdateDownload = useCallback(async () => {
+    if (!updateInfo?.assetDownloadUrl || !updateInfo.assetName) {
+      if (updateInfo?.releaseUrl) {
+        await window.havenApi.openExternalUrl(updateInfo.releaseUrl)
+      }
+      return
+    }
+    setUpdateDownload({ status: 'downloading', downloadedBytes: 0, totalBytes: updateInfo.assetSize ?? 0, percent: 0 })
+    try {
+      await window.havenApi.downloadAndInstallUpdate(
+        updateInfo.assetDownloadUrl,
+        updateInfo.assetName
+      )
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }, [updateInfo, pushToast])
+
   const value: AppContextValue = {
     snapshot,
     t,
@@ -498,6 +567,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     commandPaletteOpen,
     setCommandPaletteOpen,
     openFloatingPreview,
+    appVersion,
+    updateInfo,
+    checkingUpdate,
+    updateDownload,
+    runUpdateCheck,
+    startUpdateDownload,
     setSnapshot,
     refreshSnapshot,
     updateSettings,

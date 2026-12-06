@@ -85,7 +85,8 @@ export const NavRail: React.FC = () => {
     terminalSessions,
     vncSessions,
     rdpSessions,
-    activeTransfers
+    activeTransfers,
+    updateInfo
   } = useApp()
 
   const desktopCount = vncSessions.length + rdpSessions.length
@@ -137,6 +138,12 @@ export const NavRail: React.FC = () => {
       >
         <Settings size={20} />
         <span>{t.navSettings}</span>
+        {updateInfo?.hasUpdate && (
+          <span
+            className="nav-badge"
+            style={{ width: 9, minWidth: 9, height: 9, padding: 0, top: 6, right: 12 }}
+          />
+        )}
       </button>
     </nav>
   )

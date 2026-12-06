@@ -108,6 +108,7 @@ export interface AppSettings {
   theme: ThemeMode
   languageMode: LanguageMode
   minimizeToTray: boolean
+  autoCheckUpdates: boolean
   terminalFontSize: number
   terminalFont: TerminalFontId
   terminalColorScheme: TerminalColorSchemeId
@@ -127,6 +128,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'DARK',
   languageMode: 'SYSTEM',
   minimizeToTray: true,
+  autoCheckUpdates: true,
   terminalFontSize: 14,
   terminalFont: 'JETBRAINS_MONO',
   terminalColorScheme: 'HAVEN',
@@ -271,6 +273,27 @@ export interface PreviewOpenPayload {
   profileId: string
   target: PreviewSiblingItem
   siblings: PreviewSiblingItem[]
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseUrl: string
+  releaseNotes: string
+  publishedAt?: string
+  assetName?: string
+  assetDownloadUrl?: string
+  assetSize?: number
+}
+
+export interface UpdateDownloadProgress {
+  status: 'downloading' | 'ready' | 'error'
+  downloadedBytes: number
+  totalBytes: number
+  percent: number
+  filePath?: string
+  error?: string
 }
 
 export interface BackupImportResult {

@@ -15,6 +15,8 @@ import type {
   SshKeyRecord,
   TerminalSessionInfo,
   TransferTask,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
   VncSessionInfo
 } from '@shared/types'
 
@@ -125,6 +127,12 @@ export interface HavenApi {
   previewWindowPinToggle: () => Promise<boolean>
   previewWindowClose: () => Promise<void>
   onPreviewFullscreenChange: (cb: (fs: boolean) => void) => () => void
+
+  // App version & Updater
+  getAppVersion: () => Promise<string>
+  checkForUpdates: () => Promise<UpdateCheckResult>
+  downloadAndInstallUpdate: (downloadUrl: string, fileName: string) => Promise<string>
+  onUpdateDownloadProgress: (cb: (progress: UpdateDownloadProgress) => void) => () => void
 
   // Utilities
   openExternalUrl: (url: string) => Promise<void>
@@ -249,6 +257,12 @@ const api: HavenApi = {
   previewWindowPinToggle: () => ipcRenderer.invoke('preview:pin-toggle'),
   previewWindowClose: () => ipcRenderer.invoke('preview:close'),
   onPreviewFullscreenChange: (cb) => subscribe('preview:fullscreen-changed', cb),
+
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadAndInstallUpdate: (downloadUrl, fileName) =>
+    ipcRenderer.invoke('updater:download-and-install', downloadUrl, fileName),
+  onUpdateDownloadProgress: (cb) => subscribe('updater:download-progress', cb),
 
   openExternalUrl: (url) => ipcRenderer.invoke('util:open-external', url),
   showItemInFolder: (filePath) => ipcRenderer.invoke('util:show-in-folder', filePath),

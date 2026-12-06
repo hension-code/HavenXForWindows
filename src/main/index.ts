@@ -35,6 +35,7 @@ import { importSshConfigIntoStore } from './ssh/sshConfigParser'
 import { SshManager } from './ssh/sshManager'
 import { exportHavenBackup, importHavenBackup } from './storage/backup'
 import { HavenStore } from './storage/store'
+import { checkForUpdates, downloadInstaller } from './updater/updateChecker'
 
 let mainWindow: BrowserWindow | null = null
 let previewWindow: BrowserWindow | null = null
@@ -633,6 +634,26 @@ function registerIpcHandlers(): void {
       previewWindow.close()
     }
   })
+
+  // App version & In-app updater
+  ipcMain.handle('app:get-version', () => app.getVersion())
+  ipcMain.handle('updater:check', () => checkForUpdates(app.getVersion()))
+  ipcMain.handle(
+    'updater:download-and-install',
+    async (_e, downloadUrl: string, fileName: string) => {
+      const destPath = await downloadInstaller(downloadUrl, fileName, (progress) => {
+        sendToRenderer('updater:download-progress', progress)
+      })
+      const openErr = await shell.openPath(destPath)
+      if (openErr) {
+        throw new Error(openErr)
+      }
+      // 允许安装程序顺利更新，延迟片刻退出当前进程释放文件锁
+      isQuitting = true
+      setTimeout(() => app.quit(), 800)
+      return destPath
+    }
+  )
 
   // Utilities
   ipcMain.handle('util:open-external', (_e, url: string) => {

@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Download, Lock, Plus, Shield, Trash2, Upload } from 'lucide-react'
+import { Download, ExternalLink, Lock, Plus, RefreshCw, Shield, Trash2, Upload } from 'lucide-react'
 import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
 import type {
   LanguageMode,
@@ -12,7 +12,20 @@ import type {
 import { useApp } from '../context/AppContext'
 
 export const SettingsPage: React.FC = () => {
-  const { snapshot, setSnapshot, t, pushToast, updateSettings, lockApp } = useApp()
+  const {
+    snapshot,
+    setSnapshot,
+    t,
+    pushToast,
+    updateSettings,
+    lockApp,
+    appVersion,
+    updateInfo,
+    checkingUpdate,
+    updateDownload,
+    runUpdateCheck,
+    startUpdateDownload
+  } = useApp()
   const [tab, setTab] = useState<'general' | 'terminal' | 'security'>('general')
 
   // Snippet editor
@@ -150,6 +163,122 @@ export const SettingsPage: React.FC = () => {
                   />
                   <span>{t.minimizeToTray}</span>
                 </label>
+              </div>
+
+              {/* Software Updates Card */}
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div>
+                    <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span>{t.updatesTitle}</span>
+                      <span className="badge badge-muted mono">v{appVersion}</span>
+                      {updateInfo?.hasUpdate && (
+                        <span className="badge badge-ssh">
+                          {t.newVersionAvailable}: v{updateInfo.latestVersion}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                      {updateInfo
+                        ? updateInfo.hasUpdate
+                          ? `${t.currentVersion}: v${appVersion} → v${updateInfo.latestVersion}`
+                          : t.upToDate
+                        : `${t.currentVersion}: v${appVersion}`}
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    disabled={checkingUpdate || updateDownload?.status === 'downloading'}
+                    onClick={() => void runUpdateCheck(false)}
+                  >
+                    <RefreshCw size={13} />
+                    <span>{checkingUpdate ? t.checkingUpdates : t.checkUpdates}</span>
+                  </button>
+                </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={s.autoCheckUpdates}
+                    onChange={(e) => void updateSettings({ autoCheckUpdates: e.target.checked })}
+                  />
+                  <span>{t.autoCheckUpdates}</span>
+                </label>
+
+                {updateInfo?.hasUpdate && (
+                  <div
+                    style={{
+                      background: 'var(--bg)',
+                      border: '1px solid var(--outline-subtle)',
+                      borderRadius: 10,
+                      padding: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10
+                    }}
+                  >
+                    {updateInfo.releaseNotes && (
+                      <pre
+                        className="selectable"
+                        style={{
+                          fontFamily: 'inherit',
+                          fontSize: 12.5,
+                          color: 'var(--text-muted)',
+                          whiteSpace: 'pre-wrap',
+                          maxHeight: 160,
+                          overflowY: 'auto'
+                        }}
+                      >
+                        {updateInfo.releaseNotes}
+                      </pre>
+                    )}
+
+                    {updateDownload?.status === 'downloading' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          {t.downloadingUpdate} {updateDownload.percent}%
+                        </div>
+                        <div
+                          style={{
+                            height: 6,
+                            borderRadius: 3,
+                            background: 'var(--surface-variant)',
+                            overflow: 'hidden'
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${updateDownload.percent}%`,
+                              height: '100%',
+                              background: 'var(--primary)',
+                              transition: 'width 0.15s'
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {updateInfo.assetDownloadUrl && (
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={updateDownload?.status === 'downloading'}
+                          onClick={() => void startUpdateDownload()}
+                        >
+                          <Download size={14} />
+                          <span>{t.downloadAndInstall}</span>
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void window.havenApi.openExternalUrl(updateInfo.releaseUrl)}
+                      >
+                        <ExternalLink size={14} />
+                        <span>{t.openReleasePage}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 12, color: 'var(--text-muted)' }}>
