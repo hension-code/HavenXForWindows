@@ -11,7 +11,7 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
-    "package:win": "electron-vite build && electron-builder --win --x64",
+    "package:win": "electron-vite build && electron-builder --win --x64 --publish never",
     "package:dir": "electron-vite build && electron-builder --win --x64 --dir"
   },
   "dependencies": {
