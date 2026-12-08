@@ -161,6 +161,8 @@ export const GlobalModalsAndToasts: React.FC = () => {
     passwordPrompt,
     respondHostKey,
     respondPassword,
+    appDialog,
+    resolveAppDialog,
     isLocked,
     unlockApp,
     commandPaletteOpen,
@@ -169,6 +171,7 @@ export const GlobalModalsAndToasts: React.FC = () => {
   } = useApp()
 
   const [pwdInput, setPwdInput] = useState('')
+  const [dialogInput, setDialogInput] = useState('')
   const [unlockInput, setUnlockInput] = useState('')
   const [unlockError, setUnlockError] = useState(false)
   const [paletteQuery, setPaletteQuery] = useState('')
@@ -258,6 +261,24 @@ export const GlobalModalsAndToasts: React.FC = () => {
   useEffect(() => {
     if (passwordPrompt) setPwdInput('')
   }, [passwordPrompt])
+
+  useEffect(() => {
+    if (appDialog?.kind === 'prompt') {
+      setDialogInput(appDialog.defaultValue ?? '')
+    }
+  }, [appDialog])
+
+  useEffect(() => {
+    if (!appDialog) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        resolveAppDialog(appDialog.kind === 'confirm' ? false : null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [appDialog, resolveAppDialog])
 
   const handleUnlock = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -528,6 +549,64 @@ export const GlobalModalsAndToasts: React.FC = () => {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* In-app Confirm / Prompt Modal (avoids Electron Windows native dialog focus bug) */}
+      {appDialog && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1300 }}
+          onClick={() => resolveAppDialog(appDialog.kind === 'confirm' ? false : null)}
+        >
+          <form
+            className="modal"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (appDialog.kind === 'confirm') {
+                resolveAppDialog(true)
+              } else {
+                resolveAppDialog(dialogInput)
+              }
+            }}
+          >
+            <div className="modal-header">
+              <span className="modal-title">{appDialog.title || t.confirm}</span>
+            </div>
+            <div className="modal-body">
+              <p style={{ color: 'var(--text-muted)', fontSize: 13, lineHeight: 1.55 }}>
+                {appDialog.message}
+              </p>
+              {appDialog.kind === 'prompt' && (
+                <input
+                  className="input"
+                  type={appDialog.password ? 'password' : 'text'}
+                  autoFocus
+                  placeholder={appDialog.placeholder}
+                  value={dialogInput}
+                  onChange={(e) => setDialogInput(e.target.value)}
+                />
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => resolveAppDialog(appDialog.kind === 'confirm' ? false : null)}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                autoFocus={appDialog.kind === 'confirm'}
+                className={`btn ${appDialog.kind === 'confirm' && appDialog.danger ? 'btn-danger' : 'btn-primary'}`}
+              >
+                {t.confirm}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

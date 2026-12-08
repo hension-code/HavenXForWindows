@@ -88,6 +88,24 @@ function showAndFocusWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+  mainWindow.webContents.focus()
+}
+
+function recoverWindowFocus(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (!mainWindow.isVisible() || mainWindow.isMinimized()) return
+  // Windows 下外部原生进程（如 mstsc / CredUI）退出后，无边框窗口的 HWND 与 WebContents 焦点可能失步
+  // 通过短延迟 blur -> focus -> webContents.focus 重置原生焦点路由
+  setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized()) {
+      return
+    }
+    if (mainWindow.isFocused()) {
+      mainWindow.blur()
+      mainWindow.focus()
+    }
+    mainWindow.webContents.focus()
+  }, 60)
 }
 
 function rebuildTrayMenu(): void {
@@ -228,6 +246,11 @@ function createWindow(): void {
 
   mainWindow.on('maximize', () => sendToRenderer('window:maximized-changed', true))
   mainWindow.on('unmaximize', () => sendToRenderer('window:maximized-changed', false))
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.focus()
+    }
+  })
 
   mainWindow.on('close', (ev) => {
     if (!isQuitting && tray && store?.getSettings().minimizeToTray) {
@@ -685,7 +708,10 @@ function wireDomainEvents(): void {
   vncManager.on('vnc-state', (info) => sendToRenderer('vnc:state', info))
   vncManager.on('vnc-closed', (payload) => sendToRenderer('vnc:closed', payload))
   rdpManager.on('rdp-state', (info) => sendToRenderer('rdp:state', info))
-  rdpManager.on('rdp-closed', (payload) => sendToRenderer('rdp:closed', payload))
+  rdpManager.on('rdp-closed', (payload) => {
+    sendToRenderer('rdp:closed', payload)
+    recoverWindowFocus()
+  })
 }
 
 app.setAppUserModelId('com.hension.havenx.windows')

@@ -79,7 +79,8 @@ export const ConnectionsPage: React.FC = () => {
     openSftpForProfile,
     openVncForProfile,
     launchRdpForProfile,
-    connectProfileDefault
+    connectProfileDefault,
+    confirmDialog
   } = useApp()
 
   const [filterType, setFilterType] = useState<'ALL' | ConnectionType>('ALL')
@@ -157,7 +158,7 @@ export const ConnectionsPage: React.FC = () => {
   }
 
   const handleDeleteProfile = async (profile: ConnectionProfile): Promise<void> => {
-    if (!window.confirm(t.deleteConnectionConfirm)) return
+    if (!(await confirmDialog(t.deleteConnectionConfirm, { title: t.delete, danger: true }))) return
     const snap = await window.havenApi.deleteProfile(profile.id)
     setSnapshot(snap)
   }

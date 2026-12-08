@@ -60,7 +60,9 @@ export const SftpPage: React.FC = () => {
     activeSftpProfileId,
     activeTransfers,
     updateSettings,
-    openFloatingPreview
+    openFloatingPreview,
+    confirmDialog,
+    promptDialog
   } = useApp()
 
   const fileProfiles = useMemo(
@@ -215,7 +217,7 @@ export const SftpPage: React.FC = () => {
 
   const handleNewFolder = async (): Promise<void> => {
     if (!selectedProfileId) return
-    const name = window.prompt(t.newFolder)
+    const name = await promptDialog(t.newFolder, { title: t.newFolder })
     if (!name?.trim()) return
     try {
       await window.havenApi.sftpMkdir(selectedProfileId, joinRemote(currentPath, name.trim()))
@@ -227,7 +229,7 @@ export const SftpPage: React.FC = () => {
 
   const handleNewFile = async (): Promise<void> => {
     if (!selectedProfileId) return
-    const name = window.prompt(t.newFile)
+    const name = await promptDialog(t.newFile, { title: t.newFile })
     if (!name?.trim()) return
     const remotePath = joinRemote(currentPath, name.trim())
     try {
@@ -241,7 +243,7 @@ export const SftpPage: React.FC = () => {
 
   const handleRename = async (entry: SftpEntry): Promise<void> => {
     if (!selectedProfileId) return
-    const nextName = window.prompt(t.rename, entry.name)
+    const nextName = await promptDialog(t.rename, { title: t.rename, defaultValue: entry.name })
     if (!nextName?.trim() || nextName.trim() === entry.name) return
     try {
       await window.havenApi.sftpRename(
@@ -257,7 +259,7 @@ export const SftpPage: React.FC = () => {
 
   const handleDelete = async (entry: SftpEntry): Promise<void> => {
     if (!selectedProfileId) return
-    if (!window.confirm(`${t.delete} "${entry.name}" ?`)) return
+    if (!(await confirmDialog(`${t.delete} "${entry.name}" ?`, { title: t.delete, danger: true }))) return
     try {
       await window.havenApi.sftpDelete(selectedProfileId, entry.path, entry.isDirectory)
       await loadDir(selectedProfileId, currentPath)
@@ -810,7 +812,7 @@ const RemoteTextEditorModal: React.FC<{
   onClose: () => void
   onSaved: () => void
 }> = ({ profileId, remotePath, fileName, initialContent, onClose, onSaved }) => {
-  const { t, pushToast } = useApp()
+  const { t, pushToast, confirmDialog, promptDialog } = useApp()
   const [content, setContent] = useState(initialContent)
   const [saving, setSaving] = useState(false)
   const [showLineNumbers, setShowLineNumbers] = useState(true)
@@ -836,8 +838,8 @@ const RemoteTextEditorModal: React.FC<{
     }
   }
 
-  const handleClose = (): void => {
-    if (dirty && !window.confirm(t.editorUnsavedConfirm)) return
+  const handleClose = async (): Promise<void> => {
+    if (dirty && !(await confirmDialog(t.editorUnsavedConfirm, { danger: true }))) return
     onClose()
   }
 
@@ -853,8 +855,10 @@ const RemoteTextEditorModal: React.FC<{
     }
   }
 
-  const goToLine = (): void => {
-    const raw = window.prompt(`${t.editorGoToLine} (1 - ${lines.length}):`)
+  const goToLine = async (): Promise<void> => {
+    const raw = await promptDialog(`${t.editorGoToLine} (1 - ${lines.length}):`, {
+      title: t.editorGoToLine
+    })
     const lineNo = Number(raw)
     if (!lineNo || lineNo < 1 || lineNo > lines.length || !textareaRef.current) return
     let pos = 0

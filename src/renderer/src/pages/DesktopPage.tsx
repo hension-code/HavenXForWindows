@@ -18,7 +18,7 @@ const VncCanvasView: React.FC<{
   session: VncSessionInfo
   visible: boolean
 }> = ({ session, visible }) => {
-  const { t, pushToast } = useApp()
+  const { t, pushToast, promptDialog } = useApp()
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const rfbRef = useRef<RFB | null>(null)
   const [fitWindow, setFitWindow] = useState(true)
@@ -42,12 +42,13 @@ const VncCanvasView: React.FC<{
       setStatusText(clean ? t.statusDisconnected : t.statusError)
     }
     const onCredReq = (): void => {
-      const pwd = window.prompt('VNC Password:')
-      if (pwd !== null) {
-        ;(rfb as unknown as { sendCredentials: (c: { password: string }) => void }).sendCredentials({
-          password: pwd
-        })
-      }
+      void promptDialog('VNC Password:', { title: 'VNC', password: true }).then((pwd) => {
+        if (pwd !== null) {
+          ;(rfb as unknown as { sendCredentials: (c: { password: string }) => void }).sendCredentials({
+            password: pwd
+          })
+        }
+      })
     }
     const onClip = (ev: CustomEvent): void => {
       const text = (ev.detail as { text?: string })?.text

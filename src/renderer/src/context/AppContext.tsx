@@ -31,6 +31,22 @@ export interface ToastItem {
   kind: 'info' | 'error' | 'warning'
 }
 
+export type AppDialogState =
+  | {
+      kind: 'confirm'
+      message: string
+      title?: string
+      danger?: boolean
+    }
+  | {
+      kind: 'prompt'
+      message: string
+      title?: string
+      defaultValue?: string
+      placeholder?: string
+      password?: boolean
+    }
+
 export type { PreviewSiblingItem }
 
 interface AppContextValue {
@@ -72,6 +88,13 @@ interface AppContextValue {
   passwordPrompt: PasswordPrompt | null
   respondHostKey: (accepted: boolean) => Promise<void>
   respondPassword: (password: string | null) => Promise<void>
+  appDialog: AppDialogState | null
+  confirmDialog: (message: string, options?: { title?: string; danger?: boolean }) => Promise<boolean>
+  promptDialog: (
+    message: string,
+    options?: { title?: string; defaultValue?: string; placeholder?: string; password?: boolean }
+  ) => Promise<string | null>
+  resolveAppDialog: (result: boolean | string | null) => void
   isLocked: boolean
   lockApp: () => void
   unlockApp: (password: string) => Promise<boolean>
@@ -148,9 +171,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null)
   const [passwordPrompt, setPasswordPrompt] = useState<PasswordPrompt | null>(null)
+  const [appDialog, setAppDialog] = useState<AppDialogState | null>(null)
+  const dialogResolverRef = useRef<((result: boolean | string | null) => void) | null>(null)
   const [isLocked, setIsLocked] = useState<boolean>(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
-  const [appVersion, setAppVersion] = useState<string>('1.3.0')
+  const [appVersion, setAppVersion] = useState<string>('1.3.1')
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false)
   const [updateDownload, setUpdateDownload] = useState<UpdateDownloadProgress | null>(null)
@@ -463,6 +488,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [passwordPrompt]
   )
 
+  const resolveAppDialog = useCallback((result: boolean | string | null) => {
+    const resolver = dialogResolverRef.current
+    dialogResolverRef.current = null
+    setAppDialog(null)
+    resolver?.(result)
+  }, [])
+
+  const confirmDialog = useCallback(
+    (message: string, options?: { title?: string; danger?: boolean }): Promise<boolean> => {
+      if (dialogResolverRef.current) {
+        dialogResolverRef.current(false)
+        dialogResolverRef.current = null
+      }
+      return new Promise<boolean>((resolve) => {
+        dialogResolverRef.current = (val) => resolve(Boolean(val))
+        setAppDialog({
+          kind: 'confirm',
+          message,
+          title: options?.title,
+          danger: options?.danger
+        })
+      })
+    },
+    []
+  )
+
+  const promptDialog = useCallback(
+    (
+      message: string,
+      options?: { title?: string; defaultValue?: string; placeholder?: string; password?: boolean }
+    ): Promise<string | null> => {
+      if (dialogResolverRef.current) {
+        dialogResolverRef.current(null)
+        dialogResolverRef.current = null
+      }
+      return new Promise<string | null>((resolve) => {
+        dialogResolverRef.current = (val) => resolve(typeof val === 'string' ? val : null)
+        setAppDialog({
+          kind: 'prompt',
+          message,
+          title: options?.title,
+          defaultValue: options?.defaultValue,
+          placeholder: options?.placeholder,
+          password: options?.password
+        })
+      })
+    },
+    []
+  )
+
   const lockApp = useCallback(() => {
     if (snapshot.settings.appLockEnabled) {
       setIsLocked(true)
@@ -561,6 +636,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     passwordPrompt,
     respondHostKey,
     respondPassword,
+    appDialog,
+    confirmDialog,
+    promptDialog,
+    resolveAppDialog,
     isLocked,
     lockApp,
     unlockApp,

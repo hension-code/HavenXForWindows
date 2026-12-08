@@ -137,7 +137,8 @@ export class RdpLauncherManager extends EventEmitter {
 
   private spawnMstsc(managed: ManagedRdpSession): void {
     const child = spawn('mstsc.exe', [managed.rdpFilePath], {
-      detached: false,
+      detached: true,
+      stdio: 'ignore',
       windowsHide: false
     })
     managed.process = child
@@ -157,7 +158,11 @@ export class RdpLauncherManager extends EventEmitter {
   relaunchMstsc(sessionId: string): void {
     const managed = this.sessions.get(sessionId)
     if (!managed) return
-    spawn('mstsc.exe', [managed.rdpFilePath], { detached: false, windowsHide: false })
+    spawn('mstsc.exe', [managed.rdpFilePath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    })
   }
 
   closeRdpSession(sessionId: string): void {

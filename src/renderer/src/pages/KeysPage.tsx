@@ -3,7 +3,7 @@ import { Copy, KeyRound, Plus, Send, Trash2, Upload, X } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 
 export const KeysPage: React.FC = () => {
-  const { snapshot, setSnapshot, t, pushToast } = useApp()
+  const { snapshot, setSnapshot, t, pushToast, confirmDialog } = useApp()
   const [genOpen, setGenOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [deployKeyId, setDeployKeyId] = useState<string | null>(null)
@@ -141,7 +141,7 @@ export const KeysPage: React.FC = () => {
                     className="btn btn-ghost btn-icon"
                     title={t.delete}
                     onClick={async () => {
-                      if (!window.confirm(t.deleteKeyConfirm)) return
+                      if (!(await confirmDialog(t.deleteKeyConfirm, { title: t.delete, danger: true }))) return
                       const snap = await window.havenApi.deleteSshKey(k.id)
                       setSnapshot(snap)
                     }}
