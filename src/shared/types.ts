@@ -240,9 +240,21 @@ export interface RdpSessionInfo {
   localHost: string
   localPort: number
   viaSsh: boolean
-  status: 'running' | 'closed' | 'error'
+  wsUrl: string
+  authToken: string
+  destination: string
+  username?: string
+  domain?: string
+  hasPassword: boolean
+  status: 'connecting' | 'connected' | 'disconnected' | 'error'
   startedAt: number
   error?: string
+}
+
+export interface RdpCredentialsPayload {
+  username: string
+  password: string
+  domain?: string
 }
 
 export interface DiscoveredHost {

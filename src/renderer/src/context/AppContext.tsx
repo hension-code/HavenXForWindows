@@ -80,6 +80,8 @@ interface AppContextValue {
   closeVncSession: (sessionId: string) => Promise<void>
 
   rdpSessions: RdpSessionInfo[]
+  activeDesktopKey: string | null
+  setActiveDesktopKey: (key: string | null) => void
   launchRdpForProfile: (profileId: string) => Promise<void>
   closeRdpSession: (sessionId: string) => Promise<void>
 
@@ -168,6 +170,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [vncSessions, setVncSessions] = useState<VncSessionInfo[]>([])
   const [activeVncId, setActiveVncId] = useState<string | null>(null)
   const [rdpSessions, setRdpSessions] = useState<RdpSessionInfo[]>([])
+  const [activeDesktopKey, setActiveDesktopKey] = useState<string | null>(null)
+  const vncSessionsRef = useRef<VncSessionInfo[]>([])
+  vncSessionsRef.current = vncSessions
+  const rdpSessionsRef = useRef<RdpSessionInfo[]>([])
+  rdpSessionsRef.current = rdpSessions
 
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null)
   const [passwordPrompt, setPasswordPrompt] = useState<PasswordPrompt | null>(null)
@@ -175,7 +182,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const dialogResolverRef = useRef<((result: boolean | string | null) => void) | null>(null)
   const [isLocked, setIsLocked] = useState<boolean>(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
-  const [appVersion, setAppVersion] = useState<string>('1.3.1')
+  const [appVersion, setAppVersion] = useState<string>('1.4.0')
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false)
   const [updateDownload, setUpdateDownload] = useState<UpdateDownloadProgress | null>(null)
@@ -280,6 +287,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.havenApi.onVncClosed(({ sessionId }) => {
         setVncSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
         setActiveVncId((cur) => (cur === sessionId ? null : cur))
+        setActiveDesktopKey((cur) => (cur === `vnc:${sessionId}` ? null : cur))
       }),
       window.havenApi.onRdpState((info) => {
         setRdpSessions((prev) => {
@@ -294,6 +302,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }),
       window.havenApi.onRdpClosed(({ sessionId }) => {
         setRdpSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
+        setActiveDesktopKey((cur) => (cur === `rdp:${sessionId}` ? null : cur))
       }),
       window.havenApi.onTrayLock(() => {
         if (snapshotRef.current.settings.appLockEnabled) {
@@ -415,9 +424,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const openVncForProfile = useCallback(
     async (profileId: string) => {
       setActiveScreen('desktop')
+      const existing = vncSessionsRef.current.find((s) => s.profileId === profileId)
+      if (existing) {
+        setActiveVncId(existing.sessionId)
+        setActiveDesktopKey(`vnc:${existing.sessionId}`)
+        return
+      }
       try {
         const info = await window.havenApi.vncOpen(profileId)
         setActiveVncId(info.sessionId)
+        setActiveDesktopKey(`vnc:${info.sessionId}`)
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), 'error')
       }
@@ -432,14 +448,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const launchRdpForProfile = useCallback(
     async (profileId: string) => {
       setActiveScreen('desktop')
+      const existing = rdpSessionsRef.current.find((s) => s.profileId === profileId)
+      if (existing) {
+        setActiveDesktopKey(`rdp:${existing.sessionId}`)
+        return
+      }
       try {
         const info = await window.havenApi.rdpLaunch(profileId)
-        pushToast(`${info.label} — ${t.rdpRunning}`)
+        setActiveDesktopKey(`rdp:${info.sessionId}`)
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), 'error')
       }
     },
-    [pushToast, t.rdpRunning]
+    [pushToast]
   )
 
   const closeRdpSession = useCallback(async (sessionId: string) => {
@@ -630,6 +651,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     openVncForProfile,
     closeVncSession,
     rdpSessions,
+    activeDesktopKey,
+    setActiveDesktopKey,
     launchRdpForProfile,
     closeRdpSession,
     hostKeyPrompt,

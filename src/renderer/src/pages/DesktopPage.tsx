@@ -1,18 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import RFB from '@novnc/novnc'
 import {
   Clipboard,
-  ExternalLink,
   Keyboard,
   Maximize2,
   Minimize2,
   Monitor,
-  Power,
   Shield,
   X
 } from 'lucide-react'
 import type { VncSessionInfo } from '@shared/types'
 import { useApp } from '../context/AppContext'
+
+const RdpCanvasView = lazy(() =>
+  import('../components/RdpCanvasView').then((m) => ({ default: m.RdpCanvasView }))
+)
 
 const VncCanvasView: React.FC<{
   session: VncSessionInfo
@@ -175,16 +177,25 @@ const VncCanvasView: React.FC<{
   )
 }
 
+interface DesktopTabItem {
+  key: string
+  protocol: 'VNC' | 'RDP'
+  sessionId: string
+  label: string
+  status: string
+}
+
 export const DesktopPage: React.FC = () => {
   const {
     snapshot,
     t,
+    activeScreen,
     vncSessions,
-    activeVncId,
-    setActiveVncId,
     openVncForProfile,
     closeVncSession,
     rdpSessions,
+    activeDesktopKey,
+    setActiveDesktopKey,
     launchRdpForProfile,
     closeRdpSession
   } = useApp()
@@ -194,38 +205,131 @@ export const DesktopPage: React.FC = () => {
     [snapshot.profiles]
   )
 
-  const currentVncId = useMemo(() => {
-    if (activeVncId && vncSessions.some((s) => s.sessionId === activeVncId)) return activeVncId
-    return vncSessions[0]?.sessionId ?? null
-  }, [activeVncId, vncSessions])
+  const tabs = useMemo<DesktopTabItem[]>(() => {
+    const rdpTabs: DesktopTabItem[] = rdpSessions.map((s) => ({
+      key: `rdp:${s.sessionId}`,
+      protocol: 'RDP',
+      sessionId: s.sessionId,
+      label: s.label,
+      status: s.status
+    }))
+    const vncTabs: DesktopTabItem[] = vncSessions.map((s) => ({
+      key: `vnc:${s.sessionId}`,
+      protocol: 'VNC',
+      sessionId: s.sessionId,
+      label: s.label,
+      status: s.status
+    }))
+    return [...rdpTabs, ...vncTabs]
+  }, [rdpSessions, vncSessions])
 
-  const hasAny = vncSessions.length > 0 || rdpSessions.length > 0
+  const currentKey = useMemo(() => {
+    if (activeDesktopKey && tabs.some((tab) => tab.key === activeDesktopKey)) {
+      return activeDesktopKey
+    }
+    return tabs[0]?.key ?? null
+  }, [activeDesktopKey, tabs])
+
+  const isDesktopScreenVisible = activeScreen === 'desktop'
 
   return (
     <div className="page-container">
-      <div className="page-header">
-        <h1 className="page-title">{t.desktopTitle}</h1>
-        {desktopProfiles.length > 0 && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {desktopProfiles.slice(0, 5).map((p) => (
-              <button
-                key={p.id}
-                className="btn btn-secondary btn-sm"
-                onClick={() =>
-                  p.connectionType === 'VNC'
-                    ? void openVncForProfile(p.id)
-                    : void launchRdpForProfile(p.id)
-                }
+      {/* 紧凑单行顶栏：有活动会话时将标签栏与右侧快捷连接按钮合为一行，最大化远程桌面可视面积 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          padding: tabs.length > 0 ? '4px 10px 0' : '12px 18px',
+          background: 'var(--surface)',
+          borderBottom: '1px solid var(--outline-subtle)',
+          flexShrink: 0,
+          minHeight: 40
+        }}
+      >
+        {tabs.length > 0 ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              overflowX: 'auto',
+              flex: 1,
+              minWidth: 0
+            }}
+          >
+            {tabs.map((tab) => (
+              <div
+                key={tab.key}
+                className={`tab ${tab.key === currentKey ? 'active' : ''}`}
+                style={{ padding: '6px 10px', flexShrink: 0 }}
+                onClick={() => setActiveDesktopKey(tab.key)}
               >
-                <Monitor size={13} />
-                {p.label} ({p.connectionType})
-              </button>
+                <span className={`status-dot ${tab.status}`} />
+                <span
+                  className={`badge ${tab.protocol === 'RDP' ? 'badge-rdp' : 'badge-vnc'}`}
+                  style={{ fontSize: 10, padding: '1px 5px' }}
+                >
+                  {tab.protocol}
+                </span>
+                <span>{tab.label}</span>
+                <button
+                  className="btn btn-ghost btn-icon"
+                  style={{ padding: 2 }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (tab.protocol === 'RDP') {
+                      void closeRdpSession(tab.sessionId)
+                    } else {
+                      void closeVncSession(tab.sessionId)
+                    }
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
             ))}
+          </div>
+        ) : (
+          <h1 className="page-title">{t.desktopTitle}</h1>
+        )}
+
+        {desktopProfiles.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              flexShrink: 0,
+              paddingBottom: tabs.length > 0 ? 4 : 0
+            }}
+          >
+            {desktopProfiles.slice(0, 5).map((p) => {
+              const isOpen =
+                p.connectionType === 'RDP'
+                  ? rdpSessions.some((s) => s.profileId === p.id)
+                  : vncSessions.some((s) => s.profileId === p.id)
+              return (
+                <button
+                  key={p.id}
+                  className={`btn btn-sm ${isOpen ? 'btn-tonal' : 'btn-secondary'}`}
+                  onClick={() =>
+                    p.connectionType === 'VNC'
+                      ? void openVncForProfile(p.id)
+                      : void launchRdpForProfile(p.id)
+                  }
+                >
+                  <Monitor size={13} />
+                  {p.label} ({p.connectionType})
+                </button>
+              )
+            })}
           </div>
         )}
       </div>
 
-      {!hasAny ? (
+      {tabs.length === 0 ? (
         <div className="empty-state">
           <div className="empty-icon">
             <Monitor size={28} />
@@ -234,102 +338,44 @@ export const DesktopPage: React.FC = () => {
           <div className="empty-desc">{t.noDesktopHint}</div>
         </div>
       ) : (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          {/* Active RDP Tunnel Bar */}
-          {rdpSessions.length > 0 && (
-            <div
-              style={{
-                padding: '10px 16px',
-                background: 'var(--surface)',
-                borderBottom: '1px solid var(--outline-subtle)',
-                display: 'flex',
-                gap: 10,
-                flexWrap: 'wrap'
-              }}
-            >
-              {rdpSessions.map((r) => (
-                <div
-                  key={r.sessionId}
-                  className="card"
-                  style={{
-                    padding: '10px 14px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 14,
-                    background: 'var(--surface-variant)'
-                  }}
-                >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="badge badge-rdp">RDP</span>
-                      <strong>{r.label}</strong>
-                      <span className="badge badge-ssh">
-                        {r.viaSsh ? t.rdpTunnelActive : t.rdpDirect}
-                      </span>
-                    </div>
-                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3 }}>
-                      {r.viaSsh
-                        ? `${r.localHost}:${r.localPort} → ${r.targetHost}:${r.targetPort}`
-                        : `${r.targetHost}:${r.targetPort}`}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => void window.havenApi.rdpRelaunch(r.sessionId)}
-                    >
-                      <ExternalLink size={13} />
-                      {t.rdpRelaunch}
-                    </button>
-                    <button
-                      className="btn btn-danger btn-sm"
-                      onClick={() => void closeRdpSession(r.sessionId)}
-                    >
-                      <Power size={13} />
-                      {t.rdpCloseTunnel}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* VNC Tab Bar & Viewport */}
-          {vncSessions.length > 0 && (
-            <>
-              <div className="tabbar">
-                {vncSessions.map((s) => (
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
+          {/* 统一视口容器：切换标签或切换页面时保持所有会话连接不中断 */}
+          <div style={{ flex: 1, display: 'flex', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
+            {rdpSessions.length > 0 && (
+              <Suspense
+                fallback={
                   <div
-                    key={s.sessionId}
-                    className={`tab ${s.sessionId === currentVncId ? 'active' : ''}`}
-                    onClick={() => setActiveVncId(s.sessionId)}
+                    style={{
+                      flex: 1,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      background: '#0b0e16',
+                      color: 'var(--text-muted)',
+                      fontSize: 13
+                    }}
                   >
-                    <span className={`status-dot ${s.status}`} />
-                    <span>{s.label}</span>
-                    <button
-                      className="btn btn-ghost btn-icon"
-                      style={{ padding: 2 }}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void closeVncSession(s.sessionId)
-                      }}
-                    >
-                      <X size={12} />
-                    </button>
+                    {t.rdpConnectingHint}
                   </div>
-                ))}
-              </div>
-              <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-                {vncSessions.map((s) => (
-                  <VncCanvasView
+                }
+              >
+                {rdpSessions.map((s) => (
+                  <RdpCanvasView
                     key={s.sessionId}
                     session={s}
-                    visible={s.sessionId === currentVncId}
+                    visible={isDesktopScreenVisible && currentKey === `rdp:${s.sessionId}`}
                   />
                 ))}
-              </div>
-            </>
-          )}
+              </Suspense>
+            )}
+            {vncSessions.map((s) => (
+              <VncCanvasView
+                key={s.sessionId}
+                session={s}
+                visible={isDesktopScreenVisible && currentKey === `vnc:${s.sessionId}`}
+              />
+            ))}
+          </div>
         </div>
       )}
     </div>

@@ -9,6 +9,7 @@ import type {
   PasswordPrompt,
   PortForwardRule,
   PreviewOpenPayload,
+  RdpCredentialsPayload,
   RdpSessionInfo,
   SftpEntry,
   SnippetRecord,
@@ -112,11 +113,15 @@ export interface HavenApi {
   onVncClosed: (cb: (payload: { sessionId: string }) => void) => () => void
 
   rdpLaunch: (profileId: string) => Promise<RdpSessionInfo>
+  rdpGetCredentials: (sessionId: string) => Promise<RdpCredentialsPayload | null>
+  rdpSaveCredentials: (sessionId: string, creds: RdpCredentialsPayload) => Promise<void>
+  rdpOpenExternal: (sessionId: string) => Promise<void>
   rdpRelaunch: (sessionId: string) => Promise<void>
   rdpClose: (sessionId: string) => Promise<void>
   rdpList: () => Promise<RdpSessionInfo[]>
   onRdpState: (cb: (info: RdpSessionInfo) => void) => () => void
   onRdpClosed: (cb: (payload: { sessionId: string }) => void) => () => void
+  onRdpExternalExit: (cb: (payload: { sessionId: string }) => void) => () => void
 
   // Standalone Preview Window
   openPreviewWindow: (payload: PreviewOpenPayload) => Promise<void>
@@ -243,11 +248,15 @@ const api: HavenApi = {
   onVncClosed: (cb) => subscribe('vnc:closed', cb),
 
   rdpLaunch: (profileId) => ipcRenderer.invoke('rdp:launch', profileId),
-  rdpRelaunch: (sessionId) => ipcRenderer.invoke('rdp:relaunch', sessionId),
+  rdpGetCredentials: (sessionId) => ipcRenderer.invoke('rdp:get-credentials', sessionId),
+  rdpSaveCredentials: (sessionId, creds) => ipcRenderer.invoke('rdp:save-credentials', sessionId, creds),
+  rdpOpenExternal: (sessionId) => ipcRenderer.invoke('rdp:open-external', sessionId),
+  rdpRelaunch: (sessionId) => ipcRenderer.invoke('rdp:open-external', sessionId),
   rdpClose: (sessionId) => ipcRenderer.invoke('rdp:close', sessionId),
   rdpList: () => ipcRenderer.invoke('rdp:list'),
   onRdpState: (cb) => subscribe('rdp:state', cb),
   onRdpClosed: (cb) => subscribe('rdp:closed', cb),
+  onRdpExternalExit: (cb) => subscribe('rdp:external-exit', cb),
 
   openPreviewWindow: (payload) => ipcRenderer.invoke('preview:open', payload),
   getPreviewInitialPayload: () => ipcRenderer.invoke('preview:get-initial'),

@@ -630,7 +630,18 @@ function registerIpcHandlers(): void {
       throw err
     }
   })
-  ipcMain.handle('rdp:relaunch', (_e, sessionId: string) => rdpManager.relaunchMstsc(sessionId))
+  ipcMain.handle('rdp:get-credentials', (_e, sessionId: string) =>
+    rdpManager.getSessionCredentials(sessionId)
+  )
+  ipcMain.handle(
+    'rdp:save-credentials',
+    (_e, sessionId: string, creds: { username: string; password: string; domain?: string }) =>
+      rdpManager.updateSessionCredentials(sessionId, creds)
+  )
+  ipcMain.handle('rdp:open-external', (_e, sessionId: string) =>
+    rdpManager.openExternalMstsc(sessionId)
+  )
+  ipcMain.handle('rdp:relaunch', (_e, sessionId: string) => rdpManager.openExternalMstsc(sessionId))
   ipcMain.handle('rdp:close', (_e, sessionId: string) => rdpManager.closeRdpSession(sessionId))
   ipcMain.handle('rdp:list', () => rdpManager.getSessions())
 
@@ -708,8 +719,12 @@ function wireDomainEvents(): void {
   vncManager.on('vnc-state', (info) => sendToRenderer('vnc:state', info))
   vncManager.on('vnc-closed', (payload) => sendToRenderer('vnc:closed', payload))
   rdpManager.on('rdp-state', (info) => sendToRenderer('rdp:state', info))
+  rdpManager.on('store-updated', () => sendToRenderer('store:updated', store.getSnapshot()))
   rdpManager.on('rdp-closed', (payload) => {
     sendToRenderer('rdp:closed', payload)
+  })
+  rdpManager.on('rdp-external-exit', (payload) => {
+    sendToRenderer('rdp:external-exit', payload)
     recoverWindowFocus()
   })
 }

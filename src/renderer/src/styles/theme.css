@@ -1007,3 +1007,16 @@ pre,
   box-shadow: 0 0 8px #00e676;
   flex-shrink: 0;
 }
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}

@@ -8,6 +8,12 @@ importers:
 
   .:
     dependencies:
+      '@devolutions/iron-remote-desktop':
+        specifier: 0.12.1
+        version: 0.12.1
+      '@devolutions/iron-remote-desktop-rdp':
+        specifier: 0.9.0
+        version: 0.9.0
       '@marsaud/smb2':
         specifier: ^0.18.0
         version: 0.18.0
@@ -179,6 +185,12 @@ packages:
   '@develar/schema-utils@2.6.5':
     resolution: {integrity: sha512-0cp4PsWQ/9avqTVMCtZ+GirikIA36ikvjtHweU4/j8yLtgObI0+JUPhYFScgwlteveGB1rt3Cm8UhN04XayDig==}
     engines: {node: '>= 8.9.0'}
+
+  '@devolutions/iron-remote-desktop-rdp@0.9.0':
+    resolution: {integrity: sha512-m2yf+acRpUgat8JIkHpH9BRfKhdoxJPhti4JsT1S87JOUJBl0dLTbPpOgDgCy5zY5eBDLE+gZwAUAOvfbZwLbQ==}
+
+  '@devolutions/iron-remote-desktop@0.12.1':
+    resolution: {integrity: sha512-GH/OZDLjUiqC0PSCiv1j2iPQsa/vvkGwVMcyr1NI3KDydLS9j53Ssyvq85zc/FBxt69t3487UojOXR4fEurgPw==}
 
   '@electron/asar@3.4.1':
     resolution: {integrity: sha512-i4/rNPRS84t0vSRa2HorerGRXWyF4vThfHesw0dmcWHp+cspK743UanA0suA5Q5y8kzY2y6YKrvbIUn69BCAiA==}
@@ -2367,6 +2379,10 @@ snapshots:
     dependencies:
       ajv: 6.15.0
       ajv-keywords: 3.5.2(ajv@6.15.0)
+
+  '@devolutions/iron-remote-desktop-rdp@0.9.0': {}
+
+  '@devolutions/iron-remote-desktop@0.12.1': {}
 
   '@electron/asar@3.4.1':
     dependencies:
