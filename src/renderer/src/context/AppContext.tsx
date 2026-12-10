@@ -182,7 +182,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const dialogResolverRef = useRef<((result: boolean | string | null) => void) | null>(null)
   const [isLocked, setIsLocked] = useState<boolean>(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
-  const [appVersion, setAppVersion] = useState<string>('1.4.0')
+  const [appVersion, setAppVersion] = useState<string>('1.4.1')
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false)
   const [updateDownload, setUpdateDownload] = useState<UpdateDownloadProgress | null>(null)

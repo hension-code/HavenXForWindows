@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { RdpCapturedKeyEvent } from '@shared/rdpKeyboard'
 import type {
   AppSettings,
   BackupImportResult,
@@ -119,9 +120,22 @@ export interface HavenApi {
   rdpRelaunch: (sessionId: string) => Promise<void>
   rdpClose: (sessionId: string) => Promise<void>
   rdpList: () => Promise<RdpSessionInfo[]>
+  rdpSetKeyboardGrab: (enable: boolean) => Promise<boolean>
+  rdpIsKeyboardGrabSupported: () => Promise<boolean>
+  rdpPickSaveDir: () => Promise<string | null>
+  rdpSaveDownloadedFile: (payload: {
+    fileName: string
+    relativePath?: string
+    data: Uint8Array
+    targetDir?: string
+    promptDialog?: boolean
+  }) => Promise<{ saved: boolean; filePath?: string }>
   onRdpState: (cb: (info: RdpSessionInfo) => void) => () => void
   onRdpClosed: (cb: (payload: { sessionId: string }) => void) => () => void
   onRdpExternalExit: (cb: (payload: { sessionId: string }) => void) => () => void
+  onRdpCapturedKey: (cb: (ev: RdpCapturedKeyEvent) => void) => () => void
+  onRdpKeyboardGrabEscaped: (cb: () => void) => () => void
+  onRdpKeyboardGrabRelease: (cb: () => void) => () => void
 
   // Standalone Preview Window
   openPreviewWindow: (payload: PreviewOpenPayload) => Promise<void>
@@ -254,9 +268,16 @@ const api: HavenApi = {
   rdpRelaunch: (sessionId) => ipcRenderer.invoke('rdp:open-external', sessionId),
   rdpClose: (sessionId) => ipcRenderer.invoke('rdp:close', sessionId),
   rdpList: () => ipcRenderer.invoke('rdp:list'),
+  rdpSetKeyboardGrab: (enable) => ipcRenderer.invoke('rdp:set-keyboard-grab', enable),
+  rdpIsKeyboardGrabSupported: () => ipcRenderer.invoke('rdp:keyboard-grab-supported'),
+  rdpPickSaveDir: () => ipcRenderer.invoke('rdp:pick-save-dir'),
+  rdpSaveDownloadedFile: (payload) => ipcRenderer.invoke('rdp:save-downloaded-file', payload),
   onRdpState: (cb) => subscribe('rdp:state', cb),
   onRdpClosed: (cb) => subscribe('rdp:closed', cb),
   onRdpExternalExit: (cb) => subscribe('rdp:external-exit', cb),
+  onRdpCapturedKey: (cb) => subscribe('rdp:captured-key', cb),
+  onRdpKeyboardGrabEscaped: (cb) => subscribe('rdp:keyboard-grab-escaped', cb),
+  onRdpKeyboardGrabRelease: (cb) => subscribe('rdp:keyboard-grab-release', cb),
 
   openPreviewWindow: (payload) => ipcRenderer.invoke('preview:open', payload),
   getPreviewInitialPayload: () => ipcRenderer.invoke('preview:get-initial'),

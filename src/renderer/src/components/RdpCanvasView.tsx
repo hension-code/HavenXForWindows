@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import '@devolutions/iron-remote-desktop'
-import type { IronError, UserInteraction } from '@devolutions/iron-remote-desktop'
+import type { FileTransferProvider, IronError, UserInteraction } from '@devolutions/iron-remote-desktop'
 import {
   audioPlayback,
   Backend,
@@ -10,21 +10,34 @@ import {
   displayControl,
   displayUpdates,
   enableCredssp,
+  enableStandardRdpSecurity,
   gfxH264,
-  init as initRdpWasm
+  init as initRdpWasm,
+  RdpFileTransferProvider,
+  type FileInfo,
+  type TransferProgress
 } from '@devolutions/iron-remote-desktop-rdp'
 import {
   AlertCircle,
+  ChevronDown,
   Clipboard,
   Command,
+  Download,
   ExternalLink,
+  FileUp,
+  FolderOpen,
+  KeyRound,
   Keyboard,
+  Lock,
   Maximize2,
   Minimize2,
   RefreshCw,
   Shield,
+  Unlock,
+  Upload,
   Volume2,
-  VolumeX
+  VolumeX,
+  X
 } from 'lucide-react'
 import type { RdpSessionInfo } from '@shared/types'
 import { useApp } from '../context/AppContext'
@@ -49,6 +62,21 @@ interface IronRemoteDesktopElement extends HTMLElement {
   flexcenter: string
 }
 
+type RdpSecurityMode = 'nla' | 'tls' | 'rdp'
+
+interface RemoteFileItem {
+  info: FileInfo
+  index: number
+}
+
+interface ActiveTransferIndicator {
+  direction: 'upload' | 'download'
+  fileName: string
+  percentage: number
+  bytesTransferred: number
+  totalBytes: number
+}
+
 const SCREEN_SCALE_FIT = 1
 const SCREEN_SCALE_REAL = 3
 
@@ -59,50 +87,162 @@ function clampDesktopDimension(value: number, fallback: number): number {
   return Math.min(7680, n - (n % 2))
 }
 
-function formatIronError(err: unknown): { message: string; isCredsspOrAuth: boolean } {
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let idx = 0
+  let val = bytes
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+}
+
+function parseUserDomainInput(
+  rawInput: string,
+  fallbackDomain: string
+): { username: string; domain: string } {
+  let domain = fallbackDomain.trim()
+  if (domain === '.') domain = ''
+  const raw = rawInput.trim()
+  const sepIdx = raw.search(/[\\/]/)
+  if (sepIdx >= 0) {
+    const prefix = raw.slice(0, sepIdx).trim()
+    const userPart = raw.slice(sepIdx + 1).trim()
+    if (userPart) {
+      if (prefix === '.') {
+        return { username: userPart, domain: '' }
+      }
+      return { username: userPart, domain: prefix }
+    }
+  }
+  return { username: raw, domain }
+}
+
+function formatIronError(err: unknown): {
+  message: string
+  detail?: string
+  suggestNoNla: boolean
+  suggestStandardRdp: boolean
+  suggestChangeCreds: boolean
+} {
   if (err && typeof err === 'object') {
     const iron = err as Partial<IronError>
     const kind = typeof iron.kind === 'function' ? iron.kind() : undefined
     const details = typeof iron.rdcleanpathDetails === 'function' ? iron.rdcleanpathDetails() : undefined
     const backtrace = typeof iron.backtrace === 'function' ? iron.backtrace() : ''
+    const firstTrace = backtrace ? backtrace.split('\n')[0]?.trim() : undefined
 
     if (kind === 1) {
-      return { message: '用户名或密码错误 (WrongPassword)', isCredsspOrAuth: true }
+      return {
+        message: '用户名或密码错误 (WrongPassword)',
+        detail: firstTrace,
+        suggestNoNla: true,
+        suggestStandardRdp: false,
+        suggestChangeCreds: true
+      }
     }
     if (kind === 2) {
-      return { message: '远程桌面登录失败 (LogonFailure)', isCredsspOrAuth: true }
+      return {
+        message: '远程桌面登录失败 (LogonFailure)',
+        detail: firstTrace,
+        suggestNoNla: true,
+        suggestStandardRdp: false,
+        suggestChangeCreds: true
+      }
     }
     if (kind === 3) {
-      return { message: '访问被拒绝，请检查该账号是否具有远程桌面权限 (AccessDenied)', isCredsspOrAuth: true }
+      return {
+        message: '访问被拒绝，请检查该账号是否具有远程桌面权限 (AccessDenied)',
+        detail: firstTrace,
+        suggestNoNla: true,
+        suggestStandardRdp: false,
+        suggestChangeCreds: true
+      }
     }
     if (kind === 6) {
       return {
         message: '安全协议协商失败，目标主机可能未启用 NLA 或协议不兼容 (NegotiationFailure)',
-        isCredsspOrAuth: true
+        detail: firstTrace,
+        suggestNoNla: true,
+        suggestStandardRdp: true,
+        suggestChangeCreds: false
       }
     }
     if (details?.errorCode === 104) {
-      return { message: 'DNS 解析失败，无法解析目标主机名', isCredsspOrAuth: false }
+      return {
+        message: 'DNS 解析失败，无法解析目标主机名',
+        detail: firstTrace,
+        suggestNoNla: false,
+        suggestStandardRdp: false,
+        suggestChangeCreds: false
+      }
     }
     if (details?.errorCode === 103) {
       return {
         message: `无法连接到目标 RDP 主机${details.wsaErrorCode ? ` (WSA ${details.wsaErrorCode})` : ''}`,
-        isCredsspOrAuth: false
+        detail: firstTrace,
+        suggestNoNla: false,
+        suggestStandardRdp: false,
+        suggestChangeCreds: false
       }
     }
     if (details?.errorCode === 105) {
-      return { message: '与目标 RDP 主机的 TLS 握手失败', isCredsspOrAuth: false }
+      return {
+        message: `与目标 RDP 主机的 TLS 握手失败${details.tlsAlertCode ? ` (TLS Alert ${details.tlsAlertCode})` : ''}`,
+        detail: firstTrace,
+        suggestNoNla: true,
+        suggestStandardRdp: true,
+        suggestChangeCreds: false
+      }
     }
-    if (backtrace) {
-      const firstLine = backtrace.split('\n')[0]?.trim() || backtrace
-      return { message: firstLine, isCredsspOrAuth: false }
+    if (firstTrace) {
+      const lower = firstTrace.toLowerCase()
+      const isTlsOrCred =
+        lower.includes('tls') ||
+        lower.includes('ssl') ||
+        lower.includes('credssp') ||
+        lower.includes('ntlm') ||
+        lower.includes('sspi')
+      return {
+        message: firstTrace,
+        suggestNoNla: isTlsOrCred,
+        suggestStandardRdp: lower.includes('tls') || lower.includes('ssl'),
+        suggestChangeCreds: isTlsOrCred
+      }
     }
   }
   if (err instanceof Error) {
-    return { message: err.message, isCredsspOrAuth: false }
+    return {
+      message: err.message,
+      suggestNoNla: false,
+      suggestStandardRdp: false,
+      suggestChangeCreds: false
+    }
   }
-  return { message: String(err), isCredsspOrAuth: false }
+  return {
+    message: String(err),
+    suggestNoNla: false,
+    suggestStandardRdp: false,
+    suggestChangeCreds: false
+  }
 }
+
+const SHORTCUT_PRESETS: Array<{
+  label: string
+  keys: Array<{ code: string; key: string }>
+}> = [
+  { label: 'Win', keys: [{ code: 'MetaLeft', key: 'Meta' }] },
+  { label: 'Win + E (资源管理器)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyE', key: 'e' }] },
+  { label: 'Win + R (运行)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyR', key: 'r' }] },
+  { label: 'Win + D (显示桌面)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyD', key: 'd' }] },
+  { label: 'Win + L (锁定远程)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyL', key: 'l' }] },
+  { label: 'Win + X (系统菜单)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyX', key: 'x' }] },
+  { label: 'Win + Tab (任务视图)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'Tab', key: 'Tab' }] },
+  { label: 'Alt + Tab (切换窗口)', keys: [{ code: 'AltLeft', key: 'Alt' }, { code: 'Tab', key: 'Tab' }] },
+  { label: 'Alt + F4 (关闭窗口)', keys: [{ code: 'AltLeft', key: 'Alt' }, { code: 'F4', key: 'F4' }] }
+]
 
 export const RdpCanvasView: React.FC<{
   session: RdpSessionInfo
@@ -111,22 +251,188 @@ export const RdpCanvasView: React.FC<{
   const { t, pushToast, promptDialog } = useApp()
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const mountedElRef = useRef<IronRemoteDesktopElement | null>(null)
   const uiRef = useRef<UserInteraction | null>(null)
   const audioRef = useRef<RdpAudioPlayer | null>(null)
+  const fileTransferRef = useRef<RdpFileTransferProvider | null>(null)
   const resizeTimerRef = useRef<number | null>(null)
   const fitWindowRef = useRef(true)
   const connectedRef = useRef(false)
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
   const lastSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 })
+  const forcePromptCredsRef = useRef(false)
+  const proxyErrorRef = useRef<string | undefined>(session.error)
+  proxyErrorRef.current = session.error
+  const pendingUploadPasteRef = useRef<'none' | 'drop' | 'picker'>('none')
+  const dragDepthRef = useRef(0)
 
   const [fitWindow, setFitWindow] = useState(true)
   fitWindowRef.current = fitWindow
   const [fullscreen, setFullscreen] = useState(false)
   const [muted, setMuted] = useState(false)
-  const [useCredssp, setUseCredssp] = useState(true)
+  const [securityMode, setSecurityMode] = useState<RdpSecurityMode>('nla')
   const [reconnectSeq, setReconnectSeq] = useState(0)
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [errorDiagDetail, setErrorDiagDetail] = useState<string | null>(null)
   const [suggestNoNla, setSuggestNoNla] = useState(false)
+  const [suggestStandardRdp, setSuggestStandardRdp] = useState(false)
+  const [suggestChangeCreds, setSuggestChangeCreds] = useState(false)
+
+  // 独占键盘钩子状态
+  const [keyboardGrabSupported, setKeyboardGrabSupported] = useState(false)
+  const [keyboardGrab, setKeyboardGrab] = useState(true)
+  const [promptingCreds, setPromptingCreds] = useState(false)
+  const [shortcutsMenuOpen, setShortcutsMenuOpen] = useState(false)
+
+  // 文件传输状态
+  const [dragOver, setDragOver] = useState(false)
+  const [fileDrawerOpen, setFileDrawerOpen] = useState(false)
+  const [remoteFiles, setRemoteFiles] = useState<RemoteFileItem[]>([])
+  const [activeTransfer, setActiveTransfer] = useState<ActiveTransferIndicator | null>(null)
+  const [lastSavedPath, setLastSavedPath] = useState<string | null>(null)
+  const [hasStagedUpload, setHasStagedUpload] = useState(false)
+
+  const focusRemoteCanvas = useCallback(() => {
+    const el = mountedElRef.current
+    const canvas = el?.shadowRoot?.querySelector('canvas') as HTMLCanvasElement | null
+    if (canvas) {
+      canvas.focus({ preventScroll: true })
+    }
+  }, [])
+
+  const sendKeyCombo = useCallback(
+    (keys: Array<{ code: string; key: string }>) => {
+      if (!connectedRef.current) return
+      focusRemoteCanvas()
+      let metaKey = false
+      let altKey = false
+      let ctrlKey = false
+      let shiftKey = false
+
+      for (const k of keys) {
+        if (k.code === 'MetaLeft' || k.code === 'MetaRight') metaKey = true
+        if (k.code === 'AltLeft' || k.code === 'AltRight') altKey = true
+        if (k.code === 'ControlLeft' || k.code === 'ControlRight') ctrlKey = true
+        if (k.code === 'ShiftLeft' || k.code === 'ShiftRight') shiftKey = true
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            code: k.code,
+            key: k.key,
+            metaKey,
+            altKey,
+            ctrlKey,
+            shiftKey,
+            bubbles: true,
+            cancelable: true
+          })
+        )
+      }
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]
+        if (k.code === 'MetaLeft' || k.code === 'MetaRight') metaKey = false
+        if (k.code === 'AltLeft' || k.code === 'AltRight') altKey = false
+        if (k.code === 'ControlLeft' || k.code === 'ControlRight') ctrlKey = false
+        if (k.code === 'ShiftLeft' || k.code === 'ShiftRight') shiftKey = false
+        window.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            code: k.code,
+            key: k.key,
+            metaKey,
+            altKey,
+            ctrlKey,
+            shiftKey,
+            bubbles: true,
+            cancelable: true
+          })
+        )
+      }
+    },
+    [focusRemoteCanvas]
+  )
+
+  // 查询当前平台是否支持原生独占键盘钩子
+  useEffect(() => {
+    let mounted = true
+    void window.havenApi.rdpIsKeyboardGrabSupported().then((supported) => {
+      if (mounted) setKeyboardGrabSupported(supported)
+    })
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  // 根据当前视图可见性、连接状态和弹窗状态同步 Windows 独占键盘钩子
+  const shouldGrabNow =
+    keyboardGrabSupported &&
+    keyboardGrab &&
+    visible &&
+    connState === 'connected' &&
+    !promptingCreds &&
+    !shortcutsMenuOpen
+
+  useEffect(() => {
+    if (!keyboardGrabSupported) return
+    if (!shouldGrabNow) {
+      if (visible) {
+        void window.havenApi.rdpSetKeyboardGrab(false)
+      }
+      return
+    }
+    void window.havenApi.rdpSetKeyboardGrab(true)
+    return () => {
+      void window.havenApi.rdpSetKeyboardGrab(false)
+    }
+  }, [keyboardGrabSupported, shouldGrabNow, visible])
+
+  // 订阅底层钩子捕获到的系统快捷键并转发给当前激活的 IronRDP 画布
+  useEffect(() => {
+    const unsubKey = window.havenApi.onRdpCapturedKey((ev) => {
+      if (!visibleRef.current || !connectedRef.current) return
+      const activeTag = document.activeElement?.tagName
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
+      focusRemoteCanvas()
+      window.dispatchEvent(
+        new KeyboardEvent(ev.type, {
+          code: ev.code,
+          key: ev.key,
+          metaKey: ev.metaKey,
+          altKey: ev.altKey,
+          ctrlKey: ev.ctrlKey,
+          shiftKey: ev.shiftKey,
+          bubbles: true,
+          cancelable: true
+        })
+      )
+    })
+
+    const unsubEscape = window.havenApi.onRdpKeyboardGrabEscaped(() => {
+      if (!visibleRef.current) return
+      setKeyboardGrab(false)
+      pushToast(t.rdpKeyboardGrabEscaped)
+    })
+
+    const unsubRelease = window.havenApi.onRdpKeyboardGrabRelease(() => {
+      if (!visibleRef.current || !connectedRef.current) return
+      // 通知 IronRDP 释放可能按住的远端修饰键，防止切窗后卡键
+      window.dispatchEvent(new FocusEvent('blur'))
+    })
+
+    return () => {
+      unsubKey()
+      unsubEscape()
+      unsubRelease()
+    }
+  }, [focusRemoteCanvas, pushToast, t.rdpKeyboardGrabEscaped])
+
+  // 点击空白处关闭快捷组合键菜单
+  useEffect(() => {
+    if (!shortcutsMenuOpen) return
+    const onDocClick = (): void => setShortcutsMenuOpen(false)
+    window.addEventListener('click', onDocClick)
+    return () => window.removeEventListener('click', onDocClick)
+  }, [shortcutsMenuOpen])
 
   // 外部 mstsc 窗口关闭后，自动延迟片刻重连回应用内嵌画布，形成无缝闭环
   useEffect(() => {
@@ -172,7 +478,6 @@ export const RdpCanvasView: React.FC<{
   }, [visible])
 
   // 容器尺寸变化时防抖通知远端动态调整分辨率（MS-RDPEDISP）
-  // 监听绝对定位之外的 viewportRef，避免内部 Shadow DOM 的 min-width 反向撑大监听目标
   useEffect(() => {
     const viewport = viewportRef.current
     if (!viewport) return
@@ -181,8 +486,6 @@ export const RdpCanvasView: React.FC<{
       if (!visible || !connectedRef.current || !uiRef.current) return
       const rect = viewport.getBoundingClientRect()
       if (rect.width < 320 || rect.height < 240) return
-      // iron-remote-desktop 内部 dynamicResize 直接以 CSS 像素设置画布尺寸，
-      // 因此必须传 CSS 逻辑像素，避免高 DPI 下把画布撑出视口并裁切
       const width = clampDesktopDimension(rect.width, 1280)
       const height = clampDesktopDimension(rect.height, 720)
       if (width === lastSizeRef.current.width && height === lastSizeRef.current.height) {
@@ -216,7 +519,6 @@ export const RdpCanvasView: React.FC<{
 
     const observer = new ResizeObserver(scheduleResize)
     observer.observe(viewport)
-    // 当窗口从隐藏切回可见或进出全屏时立即校准一次尺寸
     scheduleResize()
 
     return () => {
@@ -228,13 +530,14 @@ export const RdpCanvasView: React.FC<{
     }
   }, [visible, fullscreen])
 
-  // 主生命周期：初始化 WASM、挂载 <iron-remote-desktop> 并发起 RDP 会话
+  // 主生命周期：初始化 WASM、挂载 <iron-remote-desktop>、注册文件传输并发起 RDP 会话
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
 
     let disposed = false
     let mountedEl: IronRemoteDesktopElement | null = null
+    let ftProvider: RdpFileTransferProvider | null = null
     const audioPlayer = new RdpAudioPlayer()
     audioPlayer.setMuted(muted)
     audioRef.current = audioPlayer
@@ -242,7 +545,13 @@ export const RdpCanvasView: React.FC<{
     connectedRef.current = false
     setConnState('connecting')
     setErrorMessage(null)
+    setErrorDiagDetail(null)
     setSuggestNoNla(false)
+    setSuggestStandardRdp(false)
+    setSuggestChangeCreds(false)
+    setRemoteFiles([])
+    setActiveTransfer(null)
+    setHasStagedUpload(false)
 
     void (async () => {
       try {
@@ -276,10 +585,95 @@ export const RdpCanvasView: React.FC<{
               ui.setKeyboardUnicodeMode(true)
               ui.setScale(fitWindowRef.current ? (SCREEN_SCALE_FIT as never) : (SCREEN_SCALE_REAL as never))
 
+              // 启用 RDP 剪贴板文件传输（CLIPRDR File Transfer）
+              const provider = new RdpFileTransferProvider({
+                chunkSize: 64 * 1024,
+                storageBackend: 'auto'
+              })
+              ui.enableFileTransfer(provider as unknown as FileTransferProvider)
+              ftProvider = provider
+              fileTransferRef.current = provider
+
+              provider.on('files-available', (files: FileInfo[]) => {
+                if (disposed) return
+                const downloadable: RemoteFileItem[] = []
+                files.forEach((info, index) => {
+                  if (!info.isDirectory) {
+                    downloadable.push({ info, index })
+                  }
+                })
+                setRemoteFiles(downloadable)
+                if (downloadable.length > 0) {
+                  setFileDrawerOpen(true)
+                }
+              })
+
+              provider.on('download-progress', (p: TransferProgress) => {
+                if (disposed) return
+                setActiveTransfer({
+                  direction: 'download',
+                  fileName: p.fileName,
+                  percentage: Math.round(p.percentage),
+                  bytesTransferred: p.bytesTransferred,
+                  totalBytes: p.totalBytes
+                })
+              })
+
+              provider.on('upload-progress', (p: TransferProgress) => {
+                if (disposed) return
+                setActiveTransfer({
+                  direction: 'upload',
+                  fileName: p.fileName,
+                  percentage: Math.round(p.percentage),
+                  bytesTransferred: p.bytesTransferred,
+                  totalBytes: p.totalBytes
+                })
+              })
+
+              provider.on('upload-complete', (file: File) => {
+                if (disposed) return
+                setActiveTransfer(null)
+                pushToast(`${t.rdpUploadCompleteToast}: ${file.name}`)
+              })
+
+              provider.on('format-list-response', (accepted: boolean) => {
+                if (disposed) return
+                const pendingMode = pendingUploadPasteRef.current
+                pendingUploadPasteRef.current = 'none'
+                if (pendingMode === 'none') return
+                if (accepted) {
+                  setHasStagedUpload(true)
+                  if (pendingMode === 'drop') {
+                    // 拖拽落点在远程画布上时自动尝试粘贴，并提示用户也可手动 Ctrl+V
+                    window.setTimeout(() => {
+                      if (!disposed && connectedRef.current) {
+                        focusRemoteCanvas()
+                        uiRef.current?.ctrlV()
+                      }
+                    }, 80)
+                  }
+                  pushToast(t.rdpUploadReadyToast)
+                }
+              })
+
+              provider.on('error', (ftErr) => {
+                if (disposed) return
+                setActiveTransfer(null)
+                pushToast(
+                  ftErr.fileName ? `${ftErr.fileName}: ${ftErr.message}` : ftErr.message,
+                  'error'
+                )
+              })
+
               const savedCreds = await window.havenApi.rdpGetCredentials(session.sessionId)
               if (disposed) return
 
               let promptedCreds: { username: string; password: string; domain?: string } | null = null
+              const forcePrompt = forcePromptCredsRef.current
+              forcePromptCredsRef.current = false
+
+              const useCredssp = securityMode === 'nla'
+              const useStandardRdp = securityMode === 'rdp'
 
               let builder = ui
                 .configBuilder()
@@ -300,44 +694,55 @@ export const RdpCanvasView: React.FC<{
                   })
                 )
 
-              const needInteractiveCreds = useCredssp || Boolean(savedCreds?.username)
+              if (useStandardRdp) {
+                builder = builder.withExtension(enableStandardRdpSecurity(true))
+              }
+
+              const needInteractiveCreds = useCredssp || forcePrompt || Boolean(savedCreds?.username)
               if (needInteractiveCreds) {
                 builder = builder.withExtension(
                   credentialsCallback(async () => {
-                    let username = savedCreds?.username?.trim() || ''
-                    let domain = savedCreds?.domain?.trim() || ''
-                    let password = savedCreds?.password || ''
+                    let username = forcePrompt ? '' : savedCreds?.username?.trim() || ''
+                    let domain = forcePrompt ? '' : savedCreds?.domain?.trim() || ''
+                    let password = forcePrompt ? '' : savedCreds?.password || ''
 
-                    let changed = false
-                    if (!username) {
-                      const inputUser = await promptDialog(`${session.label} (${session.targetHost})`, {
-                        title: t.rdpPromptUsername,
-                        placeholder: 'Administrator 或 DOMAIN\\user'
-                      })
-                      if (!inputUser || !inputUser.trim()) {
-                        throw new Error(t.rdpAuthCancelled)
+                    let changed = forcePrompt
+                    setPromptingCreds(true)
+                    try {
+                      if (!username) {
+                        const existingDisplay = savedCreds?.username
+                          ? savedCreds.domain
+                            ? `${savedCreds.domain}\\${savedCreds.username}`
+                            : savedCreds.username
+                          : ''
+                        const inputUser = await promptDialog(`${session.label} (${session.targetHost})`, {
+                          title: t.rdpPromptUsername,
+                          defaultValue: existingDisplay,
+                          placeholder: '本地账号填 kf 或 .\\kf；域账号填 DOMAIN\\kf'
+                        })
+                        if (!inputUser || !inputUser.trim()) {
+                          throw new Error(t.rdpAuthCancelled)
+                        }
+                        const parsed = parseUserDomainInput(inputUser, domain)
+                        username = parsed.username
+                        domain = parsed.domain
+                        changed = true
                       }
-                      const raw = inputUser.trim()
-                      if (!domain && raw.includes('\\')) {
-                        const idx = raw.indexOf('\\')
-                        domain = raw.slice(0, idx)
-                        username = raw.slice(idx + 1)
-                      } else {
-                        username = raw
-                      }
-                      changed = true
-                    }
 
-                    if (!password) {
-                      const inputPwd = await promptDialog(`${username} @ ${session.targetHost}`, {
-                        title: t.rdpPromptPassword,
-                        password: true
-                      })
-                      if (inputPwd === null || inputPwd === '') {
-                        throw new Error(t.rdpAuthCancelled)
+                      if (!password) {
+                        const displayAcct = domain ? `${domain}\\${username}` : username
+                        const inputPwd = await promptDialog(`${displayAcct} @ ${session.targetHost}`, {
+                          title: t.rdpPromptPassword,
+                          password: true
+                        })
+                        if (inputPwd === null || inputPwd === '') {
+                          throw new Error(t.rdpAuthCancelled)
+                        }
+                        password = inputPwd
+                        changed = true
                       }
-                      password = inputPwd
-                      changed = true
+                    } finally {
+                      setPromptingCreds(false)
                     }
 
                     const result = {
@@ -367,12 +772,12 @@ export const RdpCanvasView: React.FC<{
               connectedRef.current = true
               setConnState('connected')
               setErrorMessage(null)
+              setErrorDiagDetail(null)
               ui.setVisibility(true)
-              // 若本次是通过弹窗新输入的凭据且已成功认证，自动加密保存以供重连/外部 mstsc/下次打开免密使用
+              // 认证成功后自动加密保存新凭据
               if (promptedCreds) {
                 void window.havenApi.rdpSaveCredentials(session.sessionId, promptedCreds)
               }
-              // 若连接期间窗口尺寸已变化（例如刚点连接就最大化了），立即同步到当前视口尺寸
               window.setTimeout(() => {
                 if (disposed || !connectedRef.current || !uiRef.current || !viewportRef.current) return
                 const curRect = viewportRef.current.getBoundingClientRect()
@@ -389,6 +794,7 @@ export const RdpCanvasView: React.FC<{
                 uiRef.current.setScale(
                   (fitWindowRef.current ? SCREEN_SCALE_FIT : SCREEN_SCALE_REAL) as never
                 )
+                focusRemoteCanvas()
               }, 220)
 
               const termInfo = await newSession.run()
@@ -406,9 +812,12 @@ export const RdpCanvasView: React.FC<{
               const formatted = formatIronError(err)
               setConnState('error')
               setErrorMessage(formatted.message)
-              if (useCredssp && formatted.isCredsspOrAuth) {
-                setSuggestNoNla(true)
-              }
+              // 结合主进程 RDCleanPath 代理捕获的真实底层错误，便于排查 TLS/协议问题
+              const diag = proxyErrorRef.current || formatted.detail || null
+              setErrorDiagDetail(diag && diag !== formatted.message ? diag : null)
+              setSuggestNoNla(securityMode === 'nla' && formatted.suggestNoNla)
+              setSuggestStandardRdp(securityMode !== 'rdp' && formatted.suggestStandardRdp)
+              setSuggestChangeCreds(formatted.suggestChangeCreds)
             }
           })()
         }
@@ -417,6 +826,7 @@ export const RdpCanvasView: React.FC<{
         host.innerHTML = ''
         host.appendChild(el)
         mountedEl = el
+        mountedElRef.current = el
       } catch (err) {
         if (disposed) return
         setConnState('error')
@@ -427,6 +837,16 @@ export const RdpCanvasView: React.FC<{
     return () => {
       disposed = true
       connectedRef.current = false
+      if (ftProvider) {
+        try {
+          ftProvider.dispose()
+        } catch {
+          // ignore
+        }
+        if (fileTransferRef.current === ftProvider) {
+          fileTransferRef.current = null
+        }
+      }
       if (uiRef.current) {
         try {
           uiRef.current.shutdown()
@@ -438,13 +858,23 @@ export const RdpCanvasView: React.FC<{
       if (mountedEl && mountedEl.parentElement === host) {
         host.removeChild(mountedEl)
       }
+      if (mountedElRef.current === mountedEl) {
+        mountedElRef.current = null
+      }
       audioPlayer.dispose()
       if (audioRef.current === audioPlayer) {
         audioRef.current = null
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.sessionId, session.wsUrl, reconnectSeq, useCredssp])
+  }, [session.sessionId, session.wsUrl, reconnectSeq, securityMode])
+
+  // 当主进程稍晚推来代理侧错误详情时同步更新诊断区
+  useEffect(() => {
+    if (connState === 'error' && session.error && session.error !== errorMessage) {
+      setErrorDiagDetail(session.error)
+    }
+  }, [connState, session.error, errorMessage])
 
   const handleSendClipboard = useCallback(async () => {
     const ui = uiRef.current
@@ -456,6 +886,129 @@ export const RdpCanvasView: React.FC<{
       pushToast(err instanceof Error ? err.message : String(err), 'error')
     }
   }, [pushToast, t.vncClipboard])
+
+  const handlePickAndUploadFiles = useCallback(async () => {
+    const provider = fileTransferRef.current
+    if (!provider || !connectedRef.current) return
+    try {
+      const files = await provider.showFilePicker({ multiple: true })
+      if (!files || files.length === 0) return
+      pendingUploadPasteRef.current = 'picker'
+      const handle = provider.uploadFiles(files)
+      setFileDrawerOpen(true)
+      void handle.completion.catch((err) => {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      })
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }, [pushToast])
+
+  const handleViewportDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!connectedRef.current || !fileTransferRef.current) return
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current += 1
+    setDragOver(true)
+  }, [])
+
+  const handleViewportDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!connectedRef.current || !fileTransferRef.current) return
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    fileTransferRef.current.handleDragOver(e.nativeEvent)
+  }, [])
+
+  const handleViewportDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) {
+      setDragOver(false)
+    }
+  }, [])
+
+  const handleViewportDrop = useCallback(
+    async (e: React.DragEvent<HTMLDivElement>) => {
+      dragDepthRef.current = 0
+      setDragOver(false)
+      const provider = fileTransferRef.current
+      if (!provider || !connectedRef.current) return
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      try {
+        const dropped = await provider.handleDrop(e.nativeEvent)
+        if (!dropped || dropped.length === 0) return
+        pendingUploadPasteRef.current = 'drop'
+        const handle = provider.uploadFiles(dropped)
+        void handle.completion.catch((err) => {
+          pushToast(err instanceof Error ? err.message : String(err), 'error')
+        })
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast]
+  )
+
+  const handleDownloadSingle = useCallback(
+    async (item: RemoteFileItem, promptDialogSave: boolean) => {
+      const provider = fileTransferRef.current
+      if (!provider || !connectedRef.current) return
+      try {
+        const { completion } = provider.downloadFile(item.info, item.index)
+        const blob = await completion
+        const buf = new Uint8Array(await blob.arrayBuffer())
+        const res = await window.havenApi.rdpSaveDownloadedFile({
+          fileName: item.info.name,
+          relativePath: promptDialogSave ? undefined : item.info.path,
+          data: buf,
+          promptDialog: promptDialogSave
+        })
+        setActiveTransfer(null)
+        if (res.saved && res.filePath) {
+          setLastSavedPath(res.filePath)
+          pushToast(`${t.downloadFile}: ${item.info.name}`)
+        }
+      } catch (err) {
+        setActiveTransfer(null)
+        pushToast(err instanceof Error ? err.message : String(err), 'error')
+      }
+    },
+    [pushToast, t.downloadFile]
+  )
+
+  const handleDownloadAll = useCallback(async () => {
+    const provider = fileTransferRef.current
+    if (!provider || !connectedRef.current || remoteFiles.length === 0) return
+    try {
+      const targetDir = await window.havenApi.rdpPickSaveDir()
+      if (!targetDir) return
+      let savedCount = 0
+      let lastPath: string | null = null
+      for (const item of remoteFiles) {
+        const { completion } = provider.downloadFile(item.info, item.index)
+        const blob = await completion
+        const buf = new Uint8Array(await blob.arrayBuffer())
+        const res = await window.havenApi.rdpSaveDownloadedFile({
+          fileName: item.info.name,
+          relativePath: item.info.path,
+          data: buf,
+          targetDir
+        })
+        if (res.saved && res.filePath) {
+          savedCount++
+          lastPath = res.filePath
+        }
+      }
+      setActiveTransfer(null)
+      if (lastPath) setLastSavedPath(lastPath)
+      if (savedCount > 0) {
+        pushToast(`${t.rdpDownloadAll} (${savedCount})`)
+      }
+    } catch (err) {
+      setActiveTransfer(null)
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }, [pushToast, remoteFiles, t.rdpDownloadAll])
 
   const handleOpenExternalMstsc = useCallback(async () => {
     try {
@@ -517,6 +1070,26 @@ export const RdpCanvasView: React.FC<{
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {keyboardGrabSupported && (
+            <button
+              className={`btn btn-sm ${keyboardGrab ? 'btn-tonal' : 'btn-secondary'}`}
+              onClick={() => setKeyboardGrab((v) => !v)}
+              title={t.rdpKeyboardGrabHint}
+            >
+              {keyboardGrab ? <Lock size={13} /> : <Unlock size={13} />}
+              {keyboardGrab ? t.rdpKeyboardGrabOn : t.rdpKeyboardGrabOff}
+            </button>
+          )}
+          <button
+            className={`btn btn-sm ${fileDrawerOpen || remoteFiles.length > 0 ? 'btn-tonal' : 'btn-secondary'}`}
+            onClick={() => setFileDrawerOpen((v) => !v)}
+            disabled={connState !== 'connected'}
+            title={t.rdpFileTransferHint}
+          >
+            <FileUp size={13} />
+            {t.rdpFileTransfer}
+            {remoteFiles.length > 0 ? ` (${remoteFiles.length})` : ''}
+          </button>
           <button
             className={`btn btn-sm ${fitWindow ? 'btn-tonal' : 'btn-secondary'}`}
             onClick={() => setFitWindow((v) => !v)}
@@ -539,15 +1112,52 @@ export const RdpCanvasView: React.FC<{
             <Keyboard size={13} />
             {t.vncSendCtrlAltDel}
           </button>
-          <button
-            className="btn btn-secondary btn-sm"
-            onClick={() => uiRef.current?.metaKey()}
-            disabled={connState !== 'connected'}
-            title={t.rdpSendWinKey}
-          >
-            <Command size={13} />
-            Win
-          </button>
+          {/* 快捷组合键菜单 */}
+          <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+            <button
+              className={`btn btn-sm ${shortcutsMenuOpen ? 'btn-tonal' : 'btn-secondary'}`}
+              onClick={() => setShortcutsMenuOpen((v) => !v)}
+              disabled={connState !== 'connected'}
+              title={t.rdpSendWinKey}
+            >
+              <Command size={13} />
+              {t.rdpShortcuts}
+              <ChevronDown size={12} />
+            </button>
+            {shortcutsMenuOpen && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 4px)',
+                  right: 0,
+                  minWidth: 190,
+                  background: 'var(--surface-elevated, var(--surface))',
+                  border: '1px solid var(--outline)',
+                  borderRadius: 8,
+                  padding: 4,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                  zIndex: 60,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2
+                }}
+              >
+                {SHORTCUT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: 'flex-start', width: '100%', textAlign: 'left' }}
+                    onClick={() => {
+                      setShortcutsMenuOpen(false)
+                      sendKeyCombo(preset.keys)
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             className="btn btn-secondary btn-sm"
             onClick={() => void handleSendClipboard()}
@@ -582,9 +1192,13 @@ export const RdpCanvasView: React.FC<{
         </div>
       </div>
 
-      {/* RDP 渲染视口 + 状态覆盖层 */}
+      {/* RDP 渲染视口 + 拖拽上传遮罩 + 文件传输抽屉 + 状态覆盖层 */}
       <div
         ref={viewportRef}
+        onDragEnter={handleViewportDragEnter}
+        onDragOver={handleViewportDragOver}
+        onDragLeave={handleViewportDragLeave}
+        onDrop={(e) => void handleViewportDrop(e)}
         style={{
           position: 'relative',
           flex: 1,
@@ -606,6 +1220,253 @@ export const RdpCanvasView: React.FC<{
           }}
         />
 
+        {/* 拖拽文件上传高亮遮罩 */}
+        {dragOver && connState === 'connected' && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 10,
+              border: '2px dashed var(--primary)',
+              borderRadius: 12,
+              background: 'rgba(15, 23, 42, 0.72)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              pointerEvents: 'none',
+              zIndex: 30
+            }}
+          >
+            <Upload size={32} style={{ color: 'var(--primary)' }} />
+            <div style={{ fontSize: 15, fontWeight: 600 }}>{t.rdpDropToUpload}</div>
+          </div>
+        )}
+
+        {/* 底部紧凑文件传输抽屉 */}
+        {fileDrawerOpen && connState === 'connected' && (
+          <div
+            style={{
+              position: 'absolute',
+              right: 12,
+              bottom: 12,
+              width: 390,
+              maxWidth: 'calc(100% - 24px)',
+              maxHeight: 280,
+              background: 'var(--surface)',
+              border: '1px solid var(--outline)',
+              borderRadius: 10,
+              boxShadow: '0 10px 30px rgba(0, 0, 0, 0.45)',
+              display: 'flex',
+              flexDirection: 'column',
+              zIndex: 25,
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '8px 12px',
+                borderBottom: '1px solid var(--outline-subtle)',
+                gap: 8
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                <FileUp size={14} style={{ color: 'var(--primary)' }} />
+                <span>{t.rdpFileTransfer}</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  className="btn btn-tonal btn-sm"
+                  onClick={() => void handlePickAndUploadFiles()}
+                >
+                  <Upload size={12} />
+                  {t.rdpUploadFiles}
+                </button>
+                {hasStagedUpload && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      focusRemoteCanvas()
+                      uiRef.current?.ctrlV()
+                    }}
+                  >
+                    {t.rdpSendPaste}
+                  </button>
+                )}
+                <button
+                  className="btn btn-ghost btn-icon"
+                  style={{ padding: 2 }}
+                  onClick={() => setFileDrawerOpen(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+
+            {activeTransfer && (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderBottom: '1px solid var(--outline-subtle)',
+                  fontSize: 12
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: 250
+                    }}
+                  >
+                    {activeTransfer.direction === 'upload' ? '↑ ' : '↓ '}
+                    {activeTransfer.fileName}
+                  </span>
+                  <span className="mono">{activeTransfer.percentage}%</span>
+                </div>
+                <div
+                  style={{
+                    height: 4,
+                    borderRadius: 2,
+                    background: 'var(--outline-subtle)',
+                    overflow: 'hidden'
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.max(0, activeTransfer.percentage))}%`,
+                      height: '100%',
+                      background: 'var(--primary)',
+                      transition: 'width 120ms ease'
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div style={{ padding: '8px 12px', overflowY: 'auto', flex: 1 }}>
+              {remoteFiles.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                  {t.rdpNoRemoteFiles}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)'
+                    }}
+                  >
+                    <span>
+                      {t.rdpRemoteFilesAvailable} ({remoteFiles.length})
+                    </span>
+                    {remoteFiles.length > 1 && (
+                      <button
+                        className="btn btn-tonal btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11.5 }}
+                        onClick={() => void handleDownloadAll()}
+                      >
+                        <Download size={12} />
+                        {t.rdpDownloadAll}
+                      </button>
+                    )}
+                  </div>
+                  {remoteFiles.map((item) => (
+                    <div
+                      key={`${item.index}-${item.info.path ?? ''}-${item.info.name}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '5px 8px',
+                        borderRadius: 6,
+                        background: 'var(--surface-variant, rgba(255,255,255,0.04))',
+                        fontSize: 12
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            fontWeight: 500
+                          }}
+                          title={item.info.path ? `${item.info.path}\\${item.info.name}` : item.info.name}
+                        >
+                          {item.info.name}
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {formatByteSize(item.info.size)}
+                          {item.info.path ? ` · ${item.info.path}` : ''}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                        <button
+                          className="btn btn-tonal btn-sm"
+                          style={{ padding: '2px 7px', fontSize: 11.5 }}
+                          onClick={() => void handleDownloadSingle(item, false)}
+                        >
+                          <Download size={11} />
+                          {t.rdpSaveDirect}
+                        </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: '2px 7px', fontSize: 11.5 }}
+                          onClick={() => void handleDownloadSingle(item, true)}
+                        >
+                          {t.rdpSaveAs}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {lastSavedPath && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--outline-subtle)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: 11.5,
+                    color: 'var(--text-muted)'
+                  }}
+                >
+                  <span
+                    className="mono"
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    title={lastSavedPath}
+                  >
+                    {lastSavedPath}
+                  </span>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ padding: '2px 6px', fontSize: 11.5, flexShrink: 0 }}
+                    onClick={() => void window.havenApi.showItemInFolder(lastSavedPath)}
+                  >
+                    <FolderOpen size={12} />
+                    {t.rdpOpenFolder}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 连接中 / 错误 / 已断开 覆盖层 */}
         {connState !== 'connected' && (
           <div
             style={{
@@ -633,20 +1494,41 @@ export const RdpCanvasView: React.FC<{
               </>
             ) : (
               <>
-                <AlertCircle size={28} style={{ color: connState === 'error' ? 'var(--error)' : 'var(--text-muted)' }} />
+                <AlertCircle
+                  size={28}
+                  style={{ color: connState === 'error' ? 'var(--error)' : 'var(--text-muted)' }}
+                />
                 <div style={{ fontSize: 14, fontWeight: 600 }}>
                   {connState === 'error' ? t.rdpConnectFailed : t.statusDisconnected}
                 </div>
                 {errorMessage && (
                   <div
                     style={{
-                      maxWidth: 520,
+                      maxWidth: 560,
                       fontSize: 12.5,
                       color: 'var(--text-muted)',
                       wordBreak: 'break-word'
                     }}
                   >
                     {errorMessage}
+                  </div>
+                )}
+                {errorDiagDetail && (
+                  <div
+                    className="mono"
+                    style={{
+                      maxWidth: 620,
+                      fontSize: 11,
+                      color: 'var(--text-faint)',
+                      background: 'rgba(255, 255, 255, 0.04)',
+                      border: '1px solid var(--outline-subtle)',
+                      borderRadius: 6,
+                      padding: '6px 10px',
+                      wordBreak: 'break-all',
+                      userSelect: 'text'
+                    }}
+                  >
+                    {t.rdpProxyDiagDetail}: {errorDiagDetail}
                   </div>
                 )}
                 <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
@@ -657,15 +1539,38 @@ export const RdpCanvasView: React.FC<{
                     <RefreshCw size={13} />
                     {t.reconnect}
                   </button>
-                  {suggestNoNla && useCredssp && (
+                  {(suggestChangeCreds || connState === 'error') && (
                     <button
                       className="btn btn-secondary btn-sm"
                       onClick={() => {
-                        setUseCredssp(false)
+                        forcePromptCredsRef.current = true
+                        setReconnectSeq((n) => n + 1)
+                      }}
+                    >
+                      <KeyRound size={13} />
+                      {t.rdpChangeCredentials}
+                    </button>
+                  )}
+                  {suggestNoNla && securityMode === 'nla' && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setSecurityMode('tls')
                         setReconnectSeq((n) => n + 1)
                       }}
                     >
                       {t.rdpRetryWithoutNla}
+                    </button>
+                  )}
+                  {suggestStandardRdp && securityMode !== 'rdp' && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setSecurityMode('rdp')
+                        setReconnectSeq((n) => n + 1)
+                      }}
+                    >
+                      {t.rdpRetryStandardSecurity}
                     </button>
                   )}
                   <button

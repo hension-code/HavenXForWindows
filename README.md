@@ -8,7 +8,7 @@ Windows 桌面版复刻，源自 Android 项目 [HavenX](https://github.com/hens
 - **多标签终端（Terminal）**：基于 `xterm.js` 的 VT100/xterm 仿真器，支持 **标准 SSH**、纯 TypeScript **Mosh** 与 **Eternal Terminal (ET)**，支持**左右并排分屏对比**、右键上下文菜单、自动指数退避重连、预设指令（Snippets）、终端日志导出、搜索与 OSC 52 / 8 / 9 / 777 扩展支持。
 - **远程桌面（Desktop）**：
   - **VNC**：内置 `@novnc/novnc` 画布渲染（支持直连及 SSH 自动隧道转发、缩放/原始比例、全屏、发送 `Ctrl+Alt+Del`、剪贴板同步）。
-  - **RDP**：内置基于 IronRDP (WASM) + 本地 RDCleanPath 代理的应用内嵌多标签渲染（支持 H.264 硬件解码、动态分辨率自适应、远程音频播放、双向剪贴板、SSH 自动隧道转发、凭据自动加密记住与 BoringSSL 自签名证书兼容）；同时保留一键切出 Windows 原生 `mstsc.exe` 免密全屏，并在关闭外部窗口后自动无缝重连回应用内嵌画布。
+  - **RDP**：内置基于 IronRDP (WASM) + 本地 RDCleanPath 代理的应用内嵌多标签渲染（支持 H.264 硬件解码、动态分辨率自适应、远程音频播放、双向剪贴板与 **CLIPRDR 双向文件传输/拖拽上传**、**Windows 独占键盘系统快捷键捕获**（`Win+*`、`Alt+Tab` 等）、SSH 自动隧道转发、凭据自动加密记住与多级 TLS 兼容回退）；同时保留一键切出 Windows 原生 `mstsc.exe` 免密全屏，并在关闭外部窗口后自动无缝重连回应用内嵌画布。
 - **统一文件管理与独立桌面预览（Files：SFTP & SMB）**：支持 SFTP 与 SMB（含 SMB over SSH 隧道）多服务器浏览、路径直达输入框、当前目录文件名实时过滤、面包屑与目录收藏夹、拖拽上传、实时传输队列与历史记录；内置**远程文本编辑器**，图片与音视频支持**脱离主程序的独立桌面预览窗口**（支持窗口置顶、原生全屏、倍速下拉、画中画、滚轮缩放拖拽旋转与同目录列表切换）。
 - **桌面常驻与安全审计（Tray & Settings）**：支持 **Windows 系统托盘常驻**、**严格单实例秒唤醒**、连接审计日志、DPAPI 本地加密存储、主密码应用锁及与 Android 版 HavenX 字节级兼容的 `HAVEN_BACKUP_V1` 加密备份互导。
 - **SSH 密钥管理（Keys）**：本地生成 Ed25519 / RSA (2048/4096) / ECDSA (P-256/P-384) 密钥对，导入 PEM/OpenSSH 私钥，一键复制公钥与部署到主机。

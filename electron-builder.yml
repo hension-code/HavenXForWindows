@@ -10,6 +10,8 @@ files:
   - "!**/*.map"
 asarUnpack:
   - resources/**
+  - "**/*.node"
+  - node_modules/@koromix/**
 win:
   executableName: HavenX
   icon: build/icon.png

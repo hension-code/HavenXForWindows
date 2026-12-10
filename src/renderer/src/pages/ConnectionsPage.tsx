@@ -244,7 +244,7 @@ export const ConnectionsPage: React.FC = () => {
               {p.connectionType === 'SMB'
                 ? `\\\\${p.host}:${displayPort}\\${p.smbShare || '?'}`
                 : p.connectionType === 'RDP'
-                  ? `${p.rdpUsername || p.username ? `${p.rdpUsername || p.username}@` : ''}${p.host}:${displayPort}`
+                  ? `${p.rdpUsername ? `${p.rdpDomain ? `${p.rdpDomain}\\` : ''}${p.rdpUsername}@` : ''}${p.host}:${displayPort}`
                   : `${p.username ? `${p.username}@` : ''}${p.host}:${displayPort}`}
             </div>
           </div>
@@ -1020,6 +1020,7 @@ const ConnectionEditModal: React.FC<{
                   <label className="form-label">RDP {t.username}</label>
                   <input
                     className="input"
+                    placeholder="Administrator / .\user / DOMAIN\user"
                     value={form.rdpUsername ?? ''}
                     onChange={(e) => set('rdpUsername', e.target.value)}
                   />
@@ -1028,6 +1029,7 @@ const ConnectionEditModal: React.FC<{
                   <label className="form-label">{t.rdpDomain}</label>
                   <input
                     className="input"
+                    placeholder="留空表示本地账号"
                     value={form.rdpDomain ?? ''}
                     onChange={(e) => set('rdpDomain', e.target.value)}
                   />

@@ -9,9 +9,9 @@ import {
   shell,
   Tray
 } from 'electron'
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
-import { basename, join, posix as posixPath } from 'path'
+import { basename, extname, join, posix as posixPath, resolve as resolvePath } from 'path'
 import { getTranslations } from '@shared/i18n'
 import type {
   AppSettings,
@@ -20,6 +20,7 @@ import type {
   PreviewOpenPayload,
   SnippetRecord
 } from '@shared/types'
+import { RdpKeyboardHookManager } from './desktop/keyboardHook'
 import { RdpLauncherManager } from './desktop/rdpLauncher'
 import { VncBridgeManager } from './desktop/vncBridge'
 import { discoverLanHosts } from './network/discovery'
@@ -49,6 +50,24 @@ let smbManager: SmbManager
 let mediaServer: LocalMediaPreviewServer
 let vncManager: VncBridgeManager
 let rdpManager: RdpLauncherManager
+let rdpKeyboardHook: RdpKeyboardHookManager
+
+function sanitizeSafeSegment(seg: string): string {
+  return seg.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+$/, '_')
+}
+
+function buildUniqueFilePath(dir: string, fileName: string): string {
+  const safeName = sanitizeSafeSegment(basename(fileName) || 'download.bin')
+  let candidate = join(dir, safeName)
+  if (!existsSync(candidate)) return candidate
+  const ext = extname(safeName)
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName
+  for (let i = 1; i < 10_000; i++) {
+    candidate = join(dir, `${stem} (${i})${ext}`)
+    if (!existsSync(candidate)) return candidate
+  }
+  return join(dir, `${stem}-${Date.now()}${ext}`)
+}
 
 function getFileBackend(profileId: string): SftpManager | SmbManager {
   const profile = store.getProfile(profileId)
@@ -241,6 +260,9 @@ function createWindow(): void {
   })
 
   mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      rdpKeyboardHook?.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
+    }
     mainWindow?.show()
   })
 
@@ -248,7 +270,13 @@ function createWindow(): void {
   mainWindow.on('unmaximize', () => sendToRenderer('window:maximized-changed', false))
   mainWindow.on('focus', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
+      rdpKeyboardHook?.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
       mainWindow.webContents.focus()
+    }
+  })
+  mainWindow.on('blur', () => {
+    if (rdpKeyboardHook?.isGrabEnabled()) {
+      sendToRenderer('rdp:keyboard-grab-release', undefined)
     }
   })
 
@@ -644,6 +672,70 @@ function registerIpcHandlers(): void {
   ipcMain.handle('rdp:relaunch', (_e, sessionId: string) => rdpManager.openExternalMstsc(sessionId))
   ipcMain.handle('rdp:close', (_e, sessionId: string) => rdpManager.closeRdpSession(sessionId))
   ipcMain.handle('rdp:list', () => rdpManager.getSessions())
+  ipcMain.handle('rdp:set-keyboard-grab', (_e, enable: boolean) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      rdpKeyboardHook.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
+    }
+    return rdpKeyboardHook.setGrabEnabled(Boolean(enable))
+  })
+  ipcMain.handle('rdp:keyboard-grab-supported', () => rdpKeyboardHook.isSupported())
+  ipcMain.handle('rdp:pick-save-dir', async () => {
+    if (!mainWindow) return null
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Download Folder',
+      defaultPath: app.getPath('downloads'),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return res.filePaths[0]
+  })
+  ipcMain.handle(
+    'rdp:save-downloaded-file',
+    async (
+      _e,
+      payload: {
+        fileName: string
+        relativePath?: string
+        data: Uint8Array
+        targetDir?: string
+        promptDialog?: boolean
+      }
+    ) => {
+      const buf = Buffer.from(payload.data)
+      const safeFileName = sanitizeSafeSegment(basename(payload.fileName) || 'download.bin')
+
+      if (payload.promptDialog && mainWindow) {
+        const res = await dialog.showSaveDialog(mainWindow, {
+          title: 'Save Remote File',
+          defaultPath: join(app.getPath('downloads'), safeFileName)
+        })
+        if (res.canceled || !res.filePath) {
+          return { saved: false }
+        }
+        writeFileSync(res.filePath, buf)
+        return { saved: true, filePath: res.filePath }
+      }
+
+      const baseDir = resolvePath(payload.targetDir || app.getPath('downloads'))
+      let destDir = baseDir
+      if (payload.relativePath) {
+        const relSegments = payload.relativePath
+          .split(/[\\/]+/)
+          .filter((s) => s && s !== '.' && s !== '..')
+          .map(sanitizeSafeSegment)
+        if (relSegments.length > 0) {
+          const resolvedSub = resolvePath(baseDir, ...relSegments)
+          if (resolvedSub === baseDir || resolvedSub.startsWith(baseDir + '\\') || resolvedSub.startsWith(baseDir + '/')) {
+            destDir = resolvedSub
+          }
+        }
+      }
+      mkdirSync(destDir, { recursive: true })
+      const destPath = buildUniqueFilePath(destDir, safeFileName)
+      writeFileSync(destPath, buf)
+      return { saved: true, filePath: destPath }
+    }
+  )
 
   // Standalone Preview Window
   ipcMain.handle('preview:open', (_e, payload: PreviewOpenPayload) => {
@@ -727,6 +819,9 @@ function wireDomainEvents(): void {
     sendToRenderer('rdp:external-exit', payload)
     recoverWindowFocus()
   })
+  rdpKeyboardHook.on('key', (ev) => sendToRenderer('rdp:captured-key', ev))
+  rdpKeyboardHook.on('escape', () => sendToRenderer('rdp:keyboard-grab-escaped', undefined))
+  rdpKeyboardHook.on('release', () => sendToRenderer('rdp:keyboard-grab-release', undefined))
 }
 
 app.setAppUserModelId('com.hension.havenx.windows')
@@ -752,6 +847,7 @@ if (!gotSingleInstanceLock) {
     })
     vncManager = new VncBridgeManager(store, sshManager)
     rdpManager = new RdpLauncherManager(store, sshManager)
+    rdpKeyboardHook = new RdpKeyboardHookManager()
 
     registerIpcHandlers()
     wireDomainEvents()
@@ -772,6 +868,7 @@ app.on('before-quit', () => {
   }
   tray?.destroy()
   tray = null
+  rdpKeyboardHook?.dispose()
   rdpManager?.disposeAll()
   vncManager?.disposeAll()
   mediaServer?.dispose()

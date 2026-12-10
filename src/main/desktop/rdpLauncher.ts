@@ -44,17 +44,32 @@ function runCmdKey(args: string[]): Promise<void> {
   })
 }
 
-function splitUsernameDomain(rawUser: string, explicitDomain: string): { username: string; domain: string } {
-  const trimmedDomain = explicitDomain.trim()
+export function splitUsernameDomain(
+  rawUser: string,
+  explicitDomain: string
+): { username: string; domain: string } {
+  let domain = explicitDomain.trim()
+  if (domain === '.') domain = ''
+
   const trimmedUser = rawUser.trim()
-  if (!trimmedDomain && trimmedUser.includes('\\')) {
-    const idx = trimmedUser.indexOf('\\')
-    return {
-      domain: trimmedUser.slice(0, idx),
-      username: trimmedUser.slice(idx + 1)
+  const sepIdx = trimmedUser.search(/[\\/]/)
+  if (sepIdx >= 0) {
+    const prefix = trimmedUser.slice(0, sepIdx).trim()
+    const userPart = trimmedUser.slice(sepIdx + 1).trim()
+    if (userPart) {
+      if (prefix === '.') {
+        // `.\user` 或 `./user` 明确表示目标机本地账号，清空域
+        return { username: userPart, domain: '' }
+      }
+      if (!domain) {
+        return { username: userPart, domain: prefix }
+      }
+      if (prefix.toLowerCase() === domain.toLowerCase()) {
+        return { username: userPart, domain }
+      }
     }
   }
-  return { username: trimmedUser, domain: trimmedDomain }
+  return { username: trimmedUser, domain }
 }
 
 function mapNodeErrToRDCleanPath(err: unknown): { errorCode: number; wsaLastError?: number } {
@@ -193,22 +208,73 @@ function readTpktFrame(socket: Socket, timeoutMs: number): Promise<{ frame: Buff
 }
 
 const BORINGSSL_RSA_FALLBACK_CIPHERS = 'AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA'
+const BORINGSSL_TLS12_BROAD_CIPHERS =
+  'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA'
+const BORINGSSL_LEGACY_TLS1_CIPHERS =
+  'ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA:DES-CBC3-SHA'
 
-function isKeyUsageBitError(err: unknown): boolean {
+export interface TlsHandshakeProfile {
+  name: string
+  minVersion?: tls.SecureVersion
+  maxVersion?: tls.SecureVersion
+  ciphers?: string
+  disableSni?: boolean
+}
+
+export const TLS_HANDSHAKE_PROFILES: readonly TlsHandshakeProfile[] = [
+  // 1. 现代默认 TLS（支持 TLS 1.3 / 1.2 + ECDHE/RSA）
+  { name: 'default' },
+  // 2. Windows 11 / Server 默认自签名 RDP 证书缺少 Digital Signature KeyUsage，回退到 TLS 1.2 纯 RSA
+  { name: 'tls12-rsa', maxVersion: 'TLSv1.2', ciphers: BORINGSSL_RSA_FALLBACK_CIPHERS },
+  // 3. 域加固 Windows Server（禁用纯 RSA 或对 TLS 1.3 / SNI 敏感）：TLS 1.2 宽套件且不发 SNI
+  {
+    name: 'tls12-broad-no-sni',
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+    ciphers: BORINGSSL_TLS12_BROAD_CIPHERS,
+    disableSni: true
+  },
+  // 4. 旧版 Windows Server 2008 R2 / 2012 / Win7：兼容 TLS 1.0/1.1 与传统套件且不发 SNI
+  {
+    name: 'legacy-tls1-no-sni',
+    minVersion: 'TLSv1',
+    maxVersion: 'TLSv1.2',
+    ciphers: BORINGSSL_LEGACY_TLS1_CIPHERS,
+    disableSni: true
+  }
+]
+
+function isTlsHandshakeError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
-  const e = err as { code?: string; reason?: string; message?: string }
+  const e = err as { code?: string; reason?: string; message?: string; isTlsStage?: boolean }
+  if (e.isTlsStage) return true
+  const code = String(e.code ?? '')
+  const msg = String(e.message ?? '').toLowerCase()
   return (
-    e.code === 'ERR_SSL_KEY_USAGE_BIT_INCORRECT' ||
+    code.startsWith('ERR_SSL_') ||
+    code.startsWith('ERR_TLS_') ||
     e.reason === 'KEY_USAGE_BIT_INCORRECT' ||
-    Boolean(e.message?.includes('KEY_USAGE_BIT_INCORRECT'))
+    msg.includes('key_usage_bit_incorrect') ||
+    msg.includes('tls') ||
+    msg.includes('ssl')
   )
+}
+
+function formatErrorBrief(err: unknown): string {
+  if (!err || typeof err !== 'object') return String(err)
+  const e = err as { code?: string; reason?: string; message?: string }
+  const parts: string[] = []
+  if (e.code) parts.push(e.code)
+  if (e.reason && !e.code?.includes(e.reason)) parts.push(e.reason)
+  if (e.message && (!e.code || !e.message.startsWith(e.code))) parts.push(e.message)
+  return parts.join(' - ') || String(err)
 }
 
 function upgradeToTls(
   socket: Socket,
   servername: string | undefined,
   timeoutMs: number,
-  rsaKeyExchangeOnly = false
+  profile: TlsHandshakeProfile
 ): Promise<TLSSocket> {
   return new Promise((resolve, reject) => {
     let settled = false
@@ -216,24 +282,32 @@ function upgradeToTls(
       socket,
       rejectUnauthorized: false
     }
-    if (servername && !net.isIP(servername)) {
+    if (!profile.disableSni && servername && !net.isIP(servername)) {
       options.servername = servername
     }
-    if (rsaKeyExchangeOnly) {
-      // Windows 11 / Server 默认自签名 RDP 证书的 KeyUsage 仅含 Key Encipherment（缺少 Digital Signature），
-      // Electron BoringSSL 在 TLS 1.3 或 ECDHE 握手时会抛出 ERR_SSL_KEY_USAGE_BIT_INCORRECT。
-      // 回退到 TLS 1.2 纯 RSA 密钥交换套件即可完美通过握手。
-      options.maxVersion = 'TLSv1.2'
-      options.ciphers = BORINGSSL_RSA_FALLBACK_CIPHERS
+    if (profile.minVersion) options.minVersion = profile.minVersion
+    if (profile.maxVersion) options.maxVersion = profile.maxVersion
+    if (profile.ciphers) options.ciphers = profile.ciphers
+
+    const tagTlsErr = (err: Error): Error => {
+      ;(err as Error & { isTlsStage?: boolean }).isTlsStage = true
+      return err
     }
-    const tlsSocket = tls.connect(options)
+
+    let tlsSocket: TLSSocket
+    try {
+      tlsSocket = tls.connect(options)
+    } catch (syncErr) {
+      reject(tagTlsErr(syncErr instanceof Error ? syncErr : new Error(String(syncErr))))
+      return
+    }
 
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
       cleanup()
       tlsSocket.destroy()
-      reject(new Error('TLS handshake with RDP server timed out'))
+      reject(tagTlsErr(new Error('TLS handshake with RDP server timed out')))
     }, timeoutMs)
 
     const cleanup = (): void => {
@@ -255,14 +329,14 @@ function upgradeToTls(
       settled = true
       cleanup()
       tlsSocket.destroy()
-      reject(err)
+      reject(tagTlsErr(err))
     }
 
     const onClose = (): void => {
       if (settled) return
       settled = true
       cleanup()
-      reject(new Error('RDP server closed connection during TLS handshake'))
+      reject(tagTlsErr(new Error('RDP server closed connection during TLS handshake')))
     }
 
     tlsSocket.once('secureConnect', onSecureConnect)
@@ -440,7 +514,7 @@ export class RdpLauncherManager extends EventEmitter {
           }
 
           const performUpstreamHandshake = async (
-            rsaKeyExchangeOnly: boolean
+            tlsProfile: TlsHandshakeProfile
           ): Promise<{
             transport: Socket | TLSSocket
             x224Resp: Buffer
@@ -510,7 +584,7 @@ export class RdpLauncherManager extends EventEmitter {
               tcp,
               managed.info.targetHost,
               HANDSHAKE_TIMEOUT_MS,
-              rsaKeyExchangeOnly
+              tlsProfile
             )
             managed.activeSockets.delete(tcp)
             managed.activeSockets.add(tlsSock)
@@ -526,33 +600,27 @@ export class RdpLauncherManager extends EventEmitter {
             }
           }
 
-          let handshakeResult: Awaited<ReturnType<typeof performUpstreamHandshake>>
-          try {
-            handshakeResult = await performUpstreamHandshake(false)
-          } catch (firstErr) {
-            if (isKeyUsageBitError(firstErr) && !closed && ws.readyState === ws.OPEN) {
-              // 自动回退到 TLSv1.2 RSA 密钥交换，兼容 Windows 11/Server 默认自签名 RDP 证书
+          let handshakeResult: Awaited<ReturnType<typeof performUpstreamHandshake>> | null = null
+          const tlsErrors: string[] = []
+
+          for (let i = 0; i < TLS_HANDSHAKE_PROFILES.length; i++) {
+            const profile = TLS_HANDSHAKE_PROFILES[i]
+            try {
+              handshakeResult = await performUpstreamHandshake(profile)
+              break
+            } catch (attemptErr) {
               if (upstream && !upstream.destroyed) {
                 managed.activeSockets.delete(upstream)
                 upstream.destroy()
                 upstream = null
               }
-              try {
-                handshakeResult = await performUpstreamHandshake(true)
-              } catch (retryErr) {
-                sendErrorAndClose(
-                  RDCLEANPATH_ERR.TLS_HANDSHAKE_FAILED,
-                  undefined,
-                  retryErr instanceof Error ? retryErr.message : String(retryErr)
-                )
-                return
-              }
-            } else {
-              const typedErr = firstErr as Error & {
+
+              const typedErr = attemptErr as Error & {
                 code?: string
                 x224Resp?: Buffer
                 isNegFailure?: boolean
               }
+
               if (typedErr.isNegFailure) {
                 sendErrorAndClose(
                   RDCLEANPATH_ERR.NEGOTIATION,
@@ -561,16 +629,18 @@ export class RdpLauncherManager extends EventEmitter {
                 )
                 return
               }
+
               if (
-                typedErr.code === 'ENOTFOUND' ||
-                typedErr.code === 'EAI_AGAIN' ||
-                typedErr.code === 'ECONNREFUSED' ||
-                typedErr.code === 'ETIMEDOUT' ||
-                typedErr.code === 'EHOSTUNREACH' ||
-                typedErr.code === 'ENETUNREACH' ||
-                typedErr.code === 'EACCES'
+                !isTlsHandshakeError(attemptErr) &&
+                (typedErr.code === 'ENOTFOUND' ||
+                  typedErr.code === 'EAI_AGAIN' ||
+                  typedErr.code === 'ECONNREFUSED' ||
+                  typedErr.code === 'ETIMEDOUT' ||
+                  typedErr.code === 'EHOSTUNREACH' ||
+                  typedErr.code === 'ENETUNREACH' ||
+                  typedErr.code === 'EACCES')
               ) {
-                const mapped = mapNodeErrToRDCleanPath(firstErr)
+                const mapped = mapNodeErrToRDCleanPath(attemptErr)
                 sendErrorAndClose(
                   mapped.errorCode,
                   { wsaLastError: mapped.wsaLastError },
@@ -578,17 +648,36 @@ export class RdpLauncherManager extends EventEmitter {
                 )
                 return
               }
-              const isTlsErr =
-                String(typedErr.code ?? '').startsWith('ERR_SSL_') ||
-                String(typedErr.code ?? '').startsWith('ERR_TLS_') ||
-                String(typedErr.message ?? '').toLowerCase().includes('tls')
+
+              if (isTlsHandshakeError(attemptErr)) {
+                tlsErrors.push(`${profile.name}: ${formatErrorBrief(attemptErr)}`)
+                if (!closed && ws.readyState === ws.OPEN && i < TLS_HANDSHAKE_PROFILES.length - 1) {
+                  continue
+                }
+                sendErrorAndClose(
+                  RDCLEANPATH_ERR.TLS_HANDSHAKE_FAILED,
+                  undefined,
+                  `TLS handshake failed (${tlsErrors.join(' | ')})`
+                )
+                return
+              }
+
               sendErrorAndClose(
-                isTlsErr ? RDCLEANPATH_ERR.TLS_HANDSHAKE_FAILED : RDCLEANPATH_ERR.NEGOTIATION,
+                RDCLEANPATH_ERR.NEGOTIATION,
                 undefined,
-                typedErr.message || String(firstErr)
+                typedErr.message || String(attemptErr)
               )
               return
             }
+          }
+
+          if (!handshakeResult) {
+            sendErrorAndClose(
+              RDCLEANPATH_ERR.TLS_HANDSHAKE_FAILED,
+              undefined,
+              `TLS handshake failed (${tlsErrors.join(' | ')})`
+            )
+            return
           }
 
           const { transport, x224Resp, trailingBytes, serverAddr, serverCertChain, needsTls } =
@@ -691,8 +780,8 @@ export class RdpLauncherManager extends EventEmitter {
     if (profile) {
       this.store.saveProfile({
         ...profile,
-        rdpUsername: username || profile.rdpUsername || '',
-        rdpDomain: domain || profile.rdpDomain || '',
+        rdpUsername: username,
+        rdpDomain: domain,
         rdpPassword: password || profile.rdpPassword || ''
       })
       this.emit('store-updated')
@@ -758,7 +847,11 @@ export class RdpLauncherManager extends EventEmitter {
       connectPort = tunnel.localPort
     }
 
-    const rawUser = profile.rdpUsername || profile.username || ''
+    const fallbackLegacyUser =
+      profile.rdpUsername === undefined && profile.username && profile.username !== 'root'
+        ? profile.username
+        : ''
+    const rawUser = (profile.rdpUsername ?? fallbackLegacyUser).trim()
     const { username, domain } = splitUsernameDomain(rawUser, profile.rdpDomain || '')
     const password = profile.rdpPassword || ''
     const destination = formatServerAddr(profile.host, rdpPort)

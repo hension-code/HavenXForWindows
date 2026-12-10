@@ -13,7 +13,12 @@ import {
   RDCLEANPATH_ERR,
   RDCLEANPATH_VERSION_1
 } from '../src/main/desktop/rdcleanpath'
-import { RdpLauncherManager } from '../src/main/desktop/rdpLauncher'
+import {
+  RdpLauncherManager,
+  splitUsernameDomain,
+  TLS_HANDSHAKE_PROFILES
+} from '../src/main/desktop/rdpLauncher'
+import { winVkToDomKey } from '../src/shared/rdpKeyboard'
 import { SshManager } from '../src/main/ssh/sshManager'
 import { HavenStore, type SecretCipher } from '../src/main/storage/store'
 
@@ -245,5 +250,110 @@ describe('RdpLauncherManager local RDCleanPath WebSocket bridge', () => {
 
     rdpManager.closeRdpSession(session.sessionId)
     expect(rdpManager.getSessions()).toHaveLength(0)
+  })
+
+  it('does not leak default SSH username "root" into RDP session and clears domain on credential update', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'havenx-rdp-creds-'))
+    tempDirs.push(dir)
+    const store = new HavenStore(join(dir, 'store.json'), noopCipher)
+    store.saveProfile({
+      id: 'rdp-root-check',
+      label: 'Server',
+      host: '127.0.0.1',
+      port: 22,
+      username: 'root',
+      authType: 'PASSWORD',
+      colorTag: 0,
+      sortOrder: 0,
+      connectionType: 'RDP',
+      vncSshForward: false,
+      rdpPort: 3389,
+      rdpUsername: '',
+      rdpDomain: '',
+      rdpPassword: '',
+      rdpSshForward: false
+    })
+
+    const sshManager = new SshManager(store)
+    const rdpManager = new RdpLauncherManager(store, sshManager)
+    managers.push(rdpManager)
+
+    const session = await rdpManager.launchRdpSession('rdp-root-check')
+    expect(session.username).toBeUndefined()
+    expect(session.domain).toBeUndefined()
+
+    // 先保存域账号，再切换回本地账号时必须清除旧域
+    rdpManager.updateSessionCredentials(session.sessionId, {
+      username: 'IT-CHENJIANGUI/kf',
+      password: 'pwd'
+    })
+    expect(rdpManager.getSessionCredentials(session.sessionId)).toEqual({
+      username: 'kf',
+      domain: 'IT-CHENJIANGUI',
+      password: 'pwd'
+    })
+
+    rdpManager.updateSessionCredentials(session.sessionId, {
+      username: '.\\kf',
+      password: 'pwd'
+    })
+    expect(rdpManager.getSessionCredentials(session.sessionId)).toEqual({
+      username: 'kf',
+      domain: undefined,
+      password: 'pwd'
+    })
+    expect(store.getProfile('rdp-root-check')?.rdpDomain).toBe('')
+  })
+})
+
+describe('RDP username/domain parsing, TLS fallback profiles & keyboard VK mapping', () => {
+  it('parses backslash, forward slash, local .\\user and UPN usernames accurately', () => {
+    expect(splitUsernameDomain('IT-CHENJIANGUI\\kf', '')).toEqual({
+      domain: 'IT-CHENJIANGUI',
+      username: 'kf'
+    })
+    expect(splitUsernameDomain('IT-CHENJIANGUI/kf', '')).toEqual({
+      domain: 'IT-CHENJIANGUI',
+      username: 'kf'
+    })
+    expect(splitUsernameDomain('.\\kf', '')).toEqual({
+      domain: '',
+      username: 'kf'
+    })
+    expect(splitUsernameDomain('./kf', 'OLD_DOMAIN')).toEqual({
+      domain: '',
+      username: 'kf'
+    })
+    expect(splitUsernameDomain('kf', '.')).toEqual({
+      domain: '',
+      username: 'kf'
+    })
+    expect(splitUsernameDomain('kf@corp.local', '')).toEqual({
+      domain: '',
+      username: 'kf@corp.local'
+    })
+    expect(splitUsernameDomain('CORP\\alice', 'corp')).toEqual({
+      domain: 'corp',
+      username: 'alice'
+    })
+  })
+
+  it('defines multi-tier TLS handshake fallback profiles covering modern, RSA, no-SNI and legacy TLSv1', () => {
+    expect(TLS_HANDSHAKE_PROFILES.length).toBeGreaterThanOrEqual(4)
+    expect(TLS_HANDSHAKE_PROFILES[0].name).toBe('default')
+    expect(TLS_HANDSHAKE_PROFILES.some((p) => p.maxVersion === 'TLSv1.2' && p.ciphers?.includes('AES256-GCM-SHA384'))).toBe(true)
+    expect(TLS_HANDSHAKE_PROFILES.some((p) => p.minVersion === 'TLSv1' && p.disableSni === true)).toBe(true)
+  })
+
+  it('maps Windows virtual keys to DOM KeyboardEvent codes for exclusive keyboard forwarding', () => {
+    expect(winVkToDomKey(0x5b, true)).toEqual({ code: 'MetaLeft', key: 'Meta' })
+    expect(winVkToDomKey(0x5c, true)).toEqual({ code: 'MetaRight', key: 'Meta' })
+    expect(winVkToDomKey(0x45, false)).toEqual({ code: 'KeyE', key: 'e' })
+    expect(winVkToDomKey(0x09, false)).toEqual({ code: 'Tab', key: 'Tab' })
+    expect(winVkToDomKey(0x1b, false)).toEqual({ code: 'Escape', key: 'Escape' })
+    expect(winVkToDomKey(0x73, false)).toEqual({ code: 'F4', key: 'F4' })
+    expect(winVkToDomKey(0x2c, true)).toEqual({ code: 'PrintScreen', key: 'PrintScreen' })
+    expect(winVkToDomKey(0x0d, true)).toEqual({ code: 'NumpadEnter', key: 'Enter' })
+    expect(winVkToDomKey(0x0d, false)).toEqual({ code: 'Enter', key: 'Enter' })
   })
 })
