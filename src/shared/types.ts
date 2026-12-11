@@ -22,6 +22,8 @@ export type TerminalColorSchemeId =
 
 export type TerminalFontId = 'SYSTEM' | 'FIRA_CODE' | 'JETBRAINS_MONO' | 'CASCADIA_MONO'
 
+export type TerminalLocalEchoMode = 'AUTO' | 'ALWAYS' | 'OFF'
+
 export type SftpSortMode = 'NAME_ASC' | 'NAME_DESC' | 'SIZE_ASC' | 'SIZE_DESC' | 'DATE_DESC' | 'DATE_ASC'
 
 export type NavScreen = 'connections' | 'terminal' | 'desktop' | 'sftp' | 'keys' | 'settings'
@@ -112,6 +114,7 @@ export interface AppSettings {
   terminalFontSize: number
   terminalFont: TerminalFontId
   terminalColorScheme: TerminalColorSchemeId
+  terminalLocalEcho: TerminalLocalEchoMode
   sessionManager: SessionManagerType
   autoReconnect: boolean
   sftpSortMode: SftpSortMode
@@ -139,6 +142,11 @@ export function normalizeRdpAutoSyncMaxMB(value: unknown): number {
   return RDP_AUTO_SYNC_MAX_MB
 }
 
+export function normalizeTerminalLocalEchoMode(value: unknown): TerminalLocalEchoMode {
+  if (value === 'AUTO' || value === 'ALWAYS' || value === 'OFF') return value
+  return 'AUTO'
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'DARK',
   languageMode: 'SYSTEM',
@@ -147,6 +155,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   terminalFontSize: 14,
   terminalFont: 'JETBRAINS_MONO',
   terminalColorScheme: 'HAVEN',
+  terminalLocalEcho: 'AUTO',
   sessionManager: 'NONE',
   autoReconnect: true,
   sftpSortMode: 'NAME_ASC',

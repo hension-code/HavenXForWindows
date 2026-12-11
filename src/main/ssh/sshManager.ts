@@ -238,7 +238,10 @@ export class SshManager extends EventEmitter {
         }
       }
 
-      client.once('ready', () => done())
+      client.once('ready', () => {
+        client.setNoDelay(true)
+        done()
+      })
       client.once('error', (err) => done(err))
       client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
         if (prompts.length === 0) {
@@ -255,6 +258,7 @@ export class SshManager extends EventEmitter {
       })
 
       client.connect(connectConfig)
+      client.setNoDelay(true)
     })
 
     this.store.touchProfileLastConnected(profile.id)

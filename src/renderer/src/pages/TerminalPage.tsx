@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
+import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import {
+  Activity,
   ArrowRightLeft,
   ChevronDown,
   ClipboardPaste,
@@ -20,7 +22,14 @@ import {
   X
 } from 'lucide-react'
 import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
-import type { TerminalSessionInfo } from '@shared/types'
+import {
+  normalizeTerminalLocalEchoMode,
+  type TerminalSessionInfo
+} from '@shared/types'
+import {
+  TerminalLocalEchoEngine,
+  type LocalEchoOverlayState
+} from '@shared/terminalLocalEcho'
 import { useApp } from '../context/AppContext'
 
 interface TerminalInstanceProps {
@@ -29,6 +38,7 @@ interface TerminalInstanceProps {
   paneRole: 'primary' | 'secondary'
   onContextMenu: (e: React.MouseEvent, sessionId: string) => void
   onFocusPane: (sessionId: string) => void
+  onRttChange: (sessionId: string, rttMs: number | null) => void
   onRegisterHelpers: (
     sessionId: string,
     helpers: {
@@ -43,20 +53,67 @@ interface TerminalInstanceProps {
   ) => void
 }
 
+function getTerminalCellMetrics(
+  term: XTerm,
+  container: HTMLDivElement
+): { cellWidth: number; cellHeight: number; offsetLeft: number; offsetTop: number } | null {
+  const screenEl = container.querySelector('.xterm-screen') as HTMLElement | null
+  if (!screenEl || term.cols <= 0 || term.rows <= 0) return null
+
+  const coreCell = (
+    term as unknown as {
+      _core?: {
+        _renderService?: {
+          dimensions?: { css?: { cell?: { width?: number; height?: number } } }
+        }
+      }
+    }
+  )._core?._renderService?.dimensions?.css?.cell
+
+  const cellWidth =
+    coreCell?.width && coreCell.width > 0 ? coreCell.width : screenEl.offsetWidth / term.cols
+  const cellHeight =
+    coreCell?.height && coreCell.height > 0 ? coreCell.height : screenEl.offsetHeight / term.rows
+
+  if (!Number.isFinite(cellWidth) || !Number.isFinite(cellHeight) || cellWidth <= 0 || cellHeight <= 0) {
+    return null
+  }
+
+  const containerRect = container.getBoundingClientRect()
+  const screenRect = screenEl.getBoundingClientRect()
+  return {
+    cellWidth,
+    cellHeight,
+    offsetLeft: screenRect.left - containerRect.left,
+    offsetTop: screenRect.top - containerRect.top
+  }
+}
+
 const TerminalInstance: React.FC<TerminalInstanceProps> = ({
   session,
   visible,
   paneRole,
   onContextMenu,
   onFocusPane,
+  onRttChange,
   onRegisterHelpers
 }) => {
   const { snapshot, pushToast } = useApp()
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
+  const overlayTextRef = useRef<HTMLSpanElement | null>(null)
+  const overlayCursorRef = useRef<HTMLSpanElement | null>(null)
   const termRef = useRef<XTerm | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const searchRef = useRef<SearchAddon | null>(null)
+  const echoEngineRef = useRef<TerminalLocalEchoEngine | null>(null)
+  const syncOverlayRef = useRef<((state: LocalEchoOverlayState) => void) | null>(null)
+  const sessionStatusRef = useRef(session.status)
+  sessionStatusRef.current = session.status
+  const onRttChangeRef = useRef(onRttChange)
+  onRttChangeRef.current = onRttChange
 
+  const localEchoMode = normalizeTerminalLocalEchoMode(snapshot.settings.terminalLocalEcho)
   const palette =
     TERMINAL_COLOR_SCHEMES[snapshot.settings.terminalColorScheme] ?? TERMINAL_COLOR_SCHEMES.HAVEN
   const fontMeta =
@@ -107,6 +164,88 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({
     term.loadAddon(searchAddon)
     term.loadAddon(linksAddon)
     term.open(container)
+
+    // 优先启用 WebGL GPU 加速渲染，遇到显卡上下文丢失或环境不支持时自动降级为默认渲染器
+    let webglAddon: WebglAddon | null = null
+    try {
+      webglAddon = new WebglAddon()
+      webglAddon.onContextLoss(() => {
+        webglAddon?.dispose()
+        webglAddon = null
+      })
+      term.loadAddon(webglAddon)
+    } catch {
+      webglAddon = null
+    }
+
+    const echoEngine = new TerminalLocalEchoEngine(localEchoMode)
+    echoEngineRef.current = echoEngine
+    let staleTimer: number | null = null
+
+    const clearStaleTimer = (): void => {
+      if (staleTimer !== null) {
+        window.clearTimeout(staleTimer)
+        staleTimer = null
+      }
+    }
+
+    const syncOverlay = (state: LocalEchoOverlayState): void => {
+      const overlayEl = overlayRef.current
+      const textEl = overlayTextRef.current
+      const cursorEl = overlayCursorRef.current
+      if (!overlayEl || !textEl || !cursorEl) return
+
+      if (!state.visible || sessionStatusRef.current !== 'connected') {
+        overlayEl.style.display = 'none'
+        clearStaleTimer()
+        return
+      }
+
+      const buf = term.buffer.active
+      // 用户正在上翻查看历史滚动内容时，不显示光标预测叠层
+      if (buf.viewportY !== buf.baseY) {
+        overlayEl.style.display = 'none'
+        return
+      }
+
+      const metrics = getTerminalCellMetrics(term, container)
+      if (!metrics) {
+        overlayEl.style.display = 'none'
+        return
+      }
+
+      const col = buf.cursorX + state.offsetCols
+      const row = buf.cursorY
+      if (col < 0 || row < 0 || row >= term.rows) {
+        overlayEl.style.display = 'none'
+        return
+      }
+
+      const left = metrics.offsetLeft + col * metrics.cellWidth
+      const top = metrics.offsetTop + row * metrics.cellHeight
+      const coverCols = Math.max(state.text.length, Math.max(0, -state.offsetCols))
+
+      textEl.textContent = state.text
+      overlayEl.style.display = 'inline-flex'
+      overlayEl.style.transform = `translate3d(${left}px, ${top}px, 0)`
+      overlayEl.style.height = `${metrics.cellHeight}px`
+      overlayEl.style.lineHeight = `${metrics.cellHeight}px`
+      overlayEl.style.minWidth = `${(coverCols + 1) * metrics.cellWidth}px`
+      cursorEl.style.width = `${Math.max(2, Math.round(metrics.cellWidth))}px`
+      cursorEl.style.height = `${metrics.cellHeight}px`
+    }
+    syncOverlayRef.current = syncOverlay
+
+    const scheduleStalePrune = (): void => {
+      clearStaleTimer()
+      if (!echoEngine.hasPendingPredictions()) return
+      staleTimer = window.setTimeout(() => {
+        staleTimer = null
+        if (echoEngine.pruneStale()) {
+          syncOverlay(echoEngine.getOverlayState())
+        }
+      }, 1250)
+    }
 
     // OSC 52 剪贴板写入
     term.parser.registerOscHandler(52, (data) => {
@@ -164,15 +303,48 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({
 
     const onDataDisposable = term.onData((data) => {
       window.havenApi.writeTerminal(session.sessionId, data)
+      if (sessionStatusRef.current === 'connected') {
+        const buf = term.buffer.active
+        const activeLine = buf.getLine(buf.baseY + buf.cursorY)
+        const lineBeforeCursor = activeLine
+          ? activeLine.translateToString(false, 0, buf.cursorX)
+          : ''
+        const nextOverlay = echoEngine.onUserInput(data, {
+          lineBeforeCursor,
+          isAlternateBuffer: buf.type === 'alternate',
+          cursorX: buf.cursorX,
+          cols: term.cols
+        })
+        syncOverlay(nextOverlay)
+        scheduleStalePrune()
+      }
     })
 
     const onResizeDisposable = term.onResize(({ cols, rows }) => {
       window.havenApi.resizeTerminal(session.sessionId, cols, rows)
+      echoEngine.clearPredictions()
+      syncOverlay(echoEngine.getOverlayState())
+    })
+
+    const onScrollDisposable = term.onScroll(() => {
+      syncOverlay(echoEngine.getOverlayState())
     })
 
     const unsubData = window.havenApi.onTerminalData(({ sessionId, data }) => {
       if (sessionId === session.sessionId) {
-        term.write(data)
+        const receivedAt = Date.now()
+        term.write(data, () => {
+          const { overlay, rttChanged } = echoEngine.onRemoteData(data, receivedAt)
+          syncOverlay(overlay)
+          if (echoEngine.hasPendingPredictions()) {
+            scheduleStalePrune()
+          } else {
+            clearStaleTimer()
+          }
+          if (rttChanged) {
+            onRttChangeRef.current(session.sessionId, echoEngine.getRttMs())
+          }
+        })
       }
     })
 
@@ -229,15 +401,41 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({
     })
 
     return () => {
+      clearStaleTimer()
       ro.disconnect()
       unsubData()
       onDataDisposable.dispose()
       onResizeDisposable.dispose()
+      onScrollDisposable.dispose()
+      webglAddon?.dispose()
+      webglAddon = null
+      echoEngineRef.current = null
+      syncOverlayRef.current = null
       term.dispose()
       termRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.sessionId])
+
+  // 同步本地预测回显模式设置
+  useEffect(() => {
+    const engine = echoEngineRef.current
+    if (!engine) return
+    engine.setMode(localEchoMode)
+    syncOverlayRef.current?.(engine.getOverlayState())
+  }, [localEchoMode])
+
+  // 连接状态非 connected 时重置预测与延迟显示
+  useEffect(() => {
+    if (session.status !== 'connected') {
+      const engine = echoEngineRef.current
+      if (engine) {
+        engine.reset()
+        syncOverlayRef.current?.(engine.getOverlayState())
+      }
+      onRttChangeRef.current(session.sessionId, null)
+    }
+  }, [session.status, session.sessionId])
 
   // 动态更新字体、字号和配色方案
   useEffect(() => {
@@ -326,7 +524,46 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({
         </div>
       )}
       <div style={{ flex: 1, minHeight: 0, padding: '6px 8px' }}>
-        <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
+        <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+          <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
+          {/* 智能本地预测回显叠层：零侵入 xterm 缓冲，仅锚定在当前光标位置 */}
+          <div
+            ref={overlayRef}
+            aria-hidden="true"
+            style={{
+              display: 'none',
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              zIndex: 5,
+              pointerEvents: 'none',
+              alignItems: 'center',
+              background: palette.background,
+              color: palette.foreground,
+              fontFamily: fontMeta.css,
+              fontSize: snapshot.settings.terminalFontSize,
+              whiteSpace: 'pre',
+              willChange: 'transform'
+            }}
+          >
+            <span
+              ref={overlayTextRef}
+              style={{
+                borderBottom: `1px dotted ${palette.cursor}`,
+                opacity: 0.92
+              }}
+            />
+            <span
+              ref={overlayCursorRef}
+              style={{
+                display: 'inline-block',
+                background: palette.cursor,
+                opacity: 0.75,
+                flexShrink: 0
+              }}
+            />
+          </div>
+        </div>
       </div>
     </div>
   )
@@ -358,6 +595,11 @@ export const TerminalPage: React.FC = () => {
     y: number
     sessionId: string
   } | null>(null)
+  const [rttMap, setRttMap] = useState<Record<string, number | null>>({})
+
+  const handleRttChange = useCallback((sessionId: string, rttMs: number | null) => {
+    setRttMap((prev) => (prev[sessionId] === rttMs ? prev : { ...prev, [sessionId]: rttMs }))
+  }, [])
 
   const helpersMapRef = useRef<
     Map<
@@ -387,6 +629,7 @@ export const TerminalPage: React.FC = () => {
   }, [activeTerminalId, terminalSessions])
 
   const currentSession = terminalSessions.find((s) => s.sessionId === currentId) ?? null
+  const currentRtt = currentId ? (rttMap[currentId] ?? null) : null
 
   const activeSplitId = useMemo(() => {
     if (!splitSessionId || splitSessionId === currentId) return null
@@ -585,6 +828,24 @@ export const TerminalPage: React.FC = () => {
             <span className="mono">
               {currentSession.username}@{currentSession.host}:{currentSession.port}
             </span>
+            {currentSession.status === 'connected' && currentRtt !== null && (
+              <span
+                className="badge badge-muted mono"
+                title={t.terminalLatencyTitle}
+                style={{
+                  gap: 4,
+                  color:
+                    currentRtt < 80
+                      ? 'var(--success, #22c55e)'
+                      : currentRtt < 180
+                        ? 'var(--warning, #eab308)'
+                        : '#f97316'
+                }}
+              >
+                <Activity size={11} />
+                {currentRtt}ms
+              </span>
+            )}
             {currentSession.activeForwards.filter((f) => f.active).length > 0 && (
               <span className="badge badge-ssh">
                 <ArrowRightLeft size={11} />
@@ -861,6 +1122,7 @@ export const TerminalPage: React.FC = () => {
                 e.preventDefault()
                 setContextMenu({ x: e.clientX, y: e.clientY, sessionId: sid })
               }}
+              onRttChange={handleRttChange}
               onRegisterHelpers={registerHelpers}
             />
           )

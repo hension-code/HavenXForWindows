@@ -5,6 +5,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import {
   DEFAULT_APP_SETTINGS,
   normalizeRdpAutoSyncMaxMB,
+  normalizeTerminalLocalEchoMode,
   type AppSettings,
   type ConnectionLogRecord,
   type ConnectionProfile,
@@ -131,6 +132,9 @@ export class HavenStore {
         settings: {
           ...DEFAULT_APP_SETTINGS,
           ...(raw.settings ?? {}),
+          terminalLocalEcho: normalizeTerminalLocalEchoMode(
+            raw.settings?.terminalLocalEcho ?? DEFAULT_APP_SETTINGS.terminalLocalEcho
+          ),
           rdpAutoSyncMaxMB: normalizeRdpAutoSyncMaxMB(
             raw.settings?.rdpAutoSyncMaxMB ?? DEFAULT_APP_SETTINGS.rdpAutoSyncMaxMB
           )
@@ -376,6 +380,9 @@ export class HavenStore {
     const { appLockHash: _h, appLockSalt: _s, ...safePatch } = patch
     if (safePatch.rdpAutoSyncMaxMB !== undefined) {
       safePatch.rdpAutoSyncMaxMB = normalizeRdpAutoSyncMaxMB(safePatch.rdpAutoSyncMaxMB)
+    }
+    if (safePatch.terminalLocalEcho !== undefined) {
+      safePatch.terminalLocalEcho = normalizeTerminalLocalEchoMode(safePatch.terminalLocalEcho)
     }
     this.data.settings = { ...this.data.settings, ...safePatch }
     this.persist()

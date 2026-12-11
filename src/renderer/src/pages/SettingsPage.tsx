@@ -3,12 +3,14 @@ import { Download, ExternalLink, Lock, Plus, RefreshCw, Shield, Trash2, Upload }
 import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
 import {
   normalizeRdpAutoSyncMaxMB,
+  normalizeTerminalLocalEchoMode,
   RDP_AUTO_SYNC_PRESETS_MB,
   type LanguageMode,
   type LockTimeout,
   type SessionManagerType,
   type TerminalColorSchemeId,
   type TerminalFontId,
+  type TerminalLocalEchoMode,
   type ThemeMode
 } from '@shared/types'
 import { useApp } from '../context/AppContext'
@@ -414,6 +416,47 @@ export const SettingsPage: React.FC = () => {
                         </button>
                       )
                     })}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    borderTop: '1px solid var(--outline-subtle)',
+                    paddingTop: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <label className="form-label" style={{ margin: 0 }}>
+                      {t.terminalLocalEcho}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {(
+                        [
+                          { id: 'AUTO', label: t.localEchoAuto },
+                          { id: 'ALWAYS', label: t.localEchoAlways },
+                          { id: 'OFF', label: t.localEchoOff }
+                        ] as { id: TerminalLocalEchoMode; label: string }[]
+                      ).map((opt) => {
+                        const active = normalizeTerminalLocalEchoMode(s.terminalLocalEcho) === opt.id
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`chip ${active ? 'active' : ''}`}
+                            style={{ padding: '2px 8px', fontSize: 11.5 }}
+                            onClick={() => void updateSettings({ terminalLocalEcho: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                    {t.terminalLocalEchoHint}
                   </div>
                 </div>
 
