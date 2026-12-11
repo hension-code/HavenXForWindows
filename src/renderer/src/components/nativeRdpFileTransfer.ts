@@ -359,7 +359,7 @@ export class NativeRdpFileTransferProvider implements FileTransferProvider {
       return false
     }
 
-    // 如果已经同步落盘过，直接重新提交至 Windows 剪贴板即可
+    // 如果已经同步落盘且尚未超过 60 秒有效期，直接重新提交至 Windows 剪贴板即可
     if (state.stagedBatchId && !state.syncInProgress) {
       const res = await window.havenApi.rdpClipCommitRemoteStage(state.stagedBatchId)
       if (res.ok) {
@@ -369,8 +369,10 @@ export class NativeRdpFileTransferProvider implements FileTransferProvider {
           totalCount: state.files.length,
           paths: res.paths
         })
+        return true
       }
-      return res.ok
+      // 缓存已超时自动清理，清空句柄并尝试重新拉取
+      state.stagedBatchId = null
     }
 
     if (state.syncInProgress) {

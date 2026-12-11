@@ -28,7 +28,9 @@ const MAX_RETAINED_LOCAL_BATCHES = 6
 const MAX_RETAINED_REMOTE_BATCHES = 3
 const MAX_CACHED_READ_HANDLES = 4
 const READ_HANDLE_IDLE_MS = 4000
-const STALE_STAGE_DIR_MS = 6 * 60 * 60 * 1000
+const DEFAULT_REMOTE_STAGE_TTL_MS = 60 * 1000
+const RETRY_DELETE_DELAY_MS = 15 * 1000
+const STALE_STAGE_DIR_MS = 60 * 1000
 
 const INVALID_WIN_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f]/g
 
@@ -372,11 +374,15 @@ interface RemoteStageBatch {
   completedFiles: Set<number>
   createdAt: number
   committed: boolean
+  clipboardSeq?: number
+  expireTimer?: ReturnType<typeof setTimeout>
 }
 
 export interface RdpClipboardBridgeOptions {
   stageRootDir?: string
   disableNativeWin32?: boolean
+  /** 远程同步到本地临时目录后的有效时长（毫秒），超时自动删除临时文件，默认 60 秒 */
+  remoteStageTtlMs?: number
 }
 
 /**
@@ -385,6 +391,7 @@ export interface RdpClipboardBridgeOptions {
 export class RdpClipboardBridge extends EventEmitter {
   private readonly win32: Win32ClipboardBindings | null
   private readonly stageRootDir: string
+  private readonly remoteStageTtlMs: number
   private ownerHwnd: bigint = 0n
 
   private readonly activeSessions = new Set<string>()
@@ -399,11 +406,13 @@ export class RdpClipboardBridge extends EventEmitter {
   private readonly readHandleCache = new Map<string, CachedReadHandle>()
   private readonly remoteBatches = new Map<string, RemoteStageBatch>()
   private readonly remoteBatchOrder: string[] = []
+  private readonly pendingCleanupTimers = new Set<ReturnType<typeof setTimeout>>()
 
   constructor(options?: RdpClipboardBridgeOptions) {
     super()
     this.win32 = options?.disableNativeWin32 ? null : loadWin32ClipboardBindings()
     this.stageRootDir = options?.stageRootDir ?? join(tmpdir(), 'havenx-rdp-clipboard')
+    this.remoteStageTtlMs = Math.max(0, options?.remoteStageTtlMs ?? DEFAULT_REMOTE_STAGE_TTL_MS)
     this.cleanupStaleStageDirs()
   }
 
@@ -864,6 +873,8 @@ export class RdpClipboardBridge extends EventEmitter {
     }
 
     const res = this.writeClipboardFilePaths(topLevelPaths, batch.sessionId)
+    batch.clipboardSeq = res.ok ? res.seq : undefined
+    this.scheduleRemoteBatchExpiry(batch)
     this.pruneOldRemoteBatches(batchId)
     return { ok: res.ok, paths: topLevelPaths, seq: res.seq }
   }
@@ -871,15 +882,78 @@ export class RdpClipboardBridge extends EventEmitter {
   async abortRemoteStageBatch(batchId: string): Promise<void> {
     const batch = this.remoteBatches.get(batchId)
     if (!batch) return
+    if (batch.expireTimer) {
+      clearTimeout(batch.expireTimer)
+      batch.expireTimer = undefined
+    }
     this.remoteBatches.delete(batchId)
     const idx = this.remoteBatchOrder.indexOf(batchId)
     if (idx >= 0) this.remoteBatchOrder.splice(idx, 1)
 
     await this.closeBatchWriteHandles(batch)
+    this.removeStageDirWithRetry(batch.batchDir)
+  }
+
+  private scheduleRemoteBatchExpiry(batch: RemoteStageBatch): void {
+    if (batch.expireTimer) {
+      clearTimeout(batch.expireTimer)
+      batch.expireTimer = undefined
+    }
+    if (this.remoteStageTtlMs <= 0) return
+    batch.expireTimer = setTimeout(() => {
+      batch.expireTimer = undefined
+      void this.expireRemoteStageBatch(batch.batchId)
+    }, this.remoteStageTtlMs)
+  }
+
+  private async expireRemoteStageBatch(batchId: string): Promise<void> {
+    const batch = this.remoteBatches.get(batchId)
+    if (!batch) return
+    if (batch.expireTimer) {
+      clearTimeout(batch.expireTimer)
+      batch.expireTimer = undefined
+    }
+    this.remoteBatches.delete(batchId)
+    const idx = this.remoteBatchOrder.indexOf(batchId)
+    if (idx >= 0) this.remoteBatchOrder.splice(idx, 1)
+
+    // 仅当系统剪贴板仍指向本批次写入的临时文件时才清空剪贴板，绝不影响用户之后复制的新内容
+    if (
+      this.win32 &&
+      batch.clipboardSeq !== undefined &&
+      this.win32.GetClipboardSequenceNumber() === batch.clipboardSeq
+    ) {
+      if (this.openClipboardWithRetry()) {
+        try {
+          this.win32.EmptyClipboard()
+        } finally {
+          this.win32.CloseClipboard()
+        }
+        const newSeq = this.win32.GetClipboardSequenceNumber()
+        this.lastObservedSeq = newSeq
+        this.lastClipboardHadFiles = false
+        this.latestSnapshot = { seq: newSeq, hasFiles: false }
+      }
+    }
+
+    await this.closeBatchWriteHandles(batch)
+    this.removeStageDirWithRetry(batch.batchDir)
+  }
+
+  private removeStageDirWithRetry(dirPath: string, retriesLeft = 4): void {
     try {
-      rmSync(batch.batchDir, { recursive: true, force: true })
+      if (existsSync(dirPath)) {
+        rmSync(dirPath, { recursive: true, force: true })
+      }
     } catch {
-      // ignore
+      // 文件可能正被资源管理器粘贴占用，稍后延迟重试删除，不中断正在进行的粘贴
+      if (retriesLeft > 0) {
+        const timer = setTimeout(() => {
+          this.pendingCleanupTimers.delete(timer)
+          this.removeStageDirWithRetry(dirPath, retriesLeft - 1)
+        }, RETRY_DELETE_DELAY_MS)
+        this.pendingCleanupTimers.add(timer)
+      }
     }
   }
 
@@ -944,13 +1018,13 @@ export class RdpClipboardBridge extends EventEmitter {
       this.remoteBatchOrder.shift()
       const oldBatch = this.remoteBatches.get(oldestId)
       if (!oldBatch) continue
+      if (oldBatch.expireTimer) {
+        clearTimeout(oldBatch.expireTimer)
+        oldBatch.expireTimer = undefined
+      }
       this.remoteBatches.delete(oldestId)
       void this.closeBatchWriteHandles(oldBatch).finally(() => {
-        try {
-          rmSync(oldBatch.batchDir, { recursive: true, force: true })
-        } catch {
-          // ignore
-        }
+        this.removeStageDirWithRetry(oldBatch.batchDir)
       })
     }
   }
@@ -985,8 +1059,25 @@ export class RdpClipboardBridge extends EventEmitter {
       this.readHandleCache.delete(filePath)
     }
 
+    for (const timer of this.pendingCleanupTimers) {
+      clearTimeout(timer)
+    }
+    this.pendingCleanupTimers.clear()
+
     for (const batch of this.remoteBatches.values()) {
-      void this.closeBatchWriteHandles(batch)
+      if (batch.expireTimer) {
+        clearTimeout(batch.expireTimer)
+        batch.expireTimer = undefined
+      }
+      void this.closeBatchWriteHandles(batch).finally(() => {
+        try {
+          if (existsSync(batch.batchDir)) {
+            rmSync(batch.batchDir, { recursive: true, force: true })
+          }
+        } catch {
+          // ignore
+        }
+      })
     }
     this.localBatches.clear()
     this.remoteBatches.clear()

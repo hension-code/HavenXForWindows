@@ -185,6 +185,31 @@ describe('RdpClipboardBridge streaming upload & remote staging', () => {
     expect(readFileSync(saved.filePath!, 'utf8')).toBe('hello world')
   })
 
+  it('auto-expires and deletes remote staged files after TTL elapses', async () => {
+    const dir = makeTempDir()
+    const bridge = new RdpClipboardBridge({
+      stageRootDir: join(dir, 'stage'),
+      disableNativeWin32: true,
+      remoteStageTtlMs: 80
+    })
+    bridges.push(bridge)
+
+    const { batchId, batchDir } = bridge.beginRemoteStageBatch('sess-ttl', [
+      { name: 'temp.txt', size: 4, lastModified: 0, isDirectory: false }
+    ])
+    await bridge.writeRemoteStageChunk(batchId, 0, 0, Buffer.from('test'))
+    await bridge.finishRemoteStageFile(batchId, 0, 0)
+    await bridge.commitRemoteStageToClipboard(batchId)
+
+    expect(existsSync(batchDir)).toBe(true)
+    expect(bridge.getStagedRemoteFilePath(batchId, 0)).not.toBeNull()
+
+    await new Promise((resolve) => setTimeout(resolve, 160))
+
+    expect(existsSync(batchDir)).toBe(false)
+    expect(bridge.getStagedRemoteFilePath(batchId, 0)).toBeNull()
+  })
+
   it('loads native Win32 clipboard bindings cleanly on Windows without modifying system clipboard', () => {
     if (process.platform !== 'win32') return
     const bridge = new RdpClipboardBridge({ stageRootDir: makeTempDir() })
