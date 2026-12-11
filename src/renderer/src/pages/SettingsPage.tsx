@@ -1,13 +1,15 @@
 import React, { useState } from 'react'
 import { Download, ExternalLink, Lock, Plus, RefreshCw, Shield, Trash2, Upload } from 'lucide-react'
 import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
-import type {
-  LanguageMode,
-  LockTimeout,
-  SessionManagerType,
-  TerminalColorSchemeId,
-  TerminalFontId,
-  ThemeMode
+import {
+  normalizeRdpAutoSyncMaxMB,
+  RDP_AUTO_SYNC_PRESETS_MB,
+  type LanguageMode,
+  type LockTimeout,
+  type SessionManagerType,
+  type TerminalColorSchemeId,
+  type TerminalFontId,
+  type ThemeMode
 } from '@shared/types'
 import { useApp } from '../context/AppContext'
 
@@ -178,8 +180,8 @@ export const SettingsPage: React.FC = () => {
                       {t.rdpAutoSyncMaxLabel}
                     </label>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      {[0, 50, 100, 256, 512, 1024].map((preset) => {
-                        const active = (s.rdpAutoSyncMaxMB ?? 100) === preset
+                      {RDP_AUTO_SYNC_PRESETS_MB.map((preset) => {
+                        const active = normalizeRdpAutoSyncMaxMB(s.rdpAutoSyncMaxMB) === preset
                         return (
                           <button
                             key={preset}
@@ -192,22 +194,6 @@ export const SettingsPage: React.FC = () => {
                           </button>
                         )
                       })}
-                      <input
-                        type="number"
-                        className="input mono"
-                        min={0}
-                        max={2048}
-                        step={10}
-                        style={{ width: 84, padding: '4px 8px', fontSize: 12.5 }}
-                        value={s.rdpAutoSyncMaxMB ?? 100}
-                        onChange={(e) => {
-                          const raw = Number(e.target.value)
-                          const clamped = Number.isFinite(raw)
-                            ? Math.max(0, Math.min(2048, Math.round(raw)))
-                            : 0
-                          void updateSettings({ rdpAutoSyncMaxMB: clamped })
-                        }}
-                      />
                     </div>
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>

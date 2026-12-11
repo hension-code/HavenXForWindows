@@ -4,6 +4,7 @@ import { dirname, join } from 'path'
 import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import {
   DEFAULT_APP_SETTINGS,
+  normalizeRdpAutoSyncMaxMB,
   type AppSettings,
   type ConnectionLogRecord,
   type ConnectionProfile,
@@ -127,7 +128,13 @@ export class HavenStore {
         knownHosts: raw.knownHosts ?? [],
         portForwards: raw.portForwards ?? [],
         snippets: raw.snippets ?? empty.snippets,
-        settings: { ...DEFAULT_APP_SETTINGS, ...(raw.settings ?? {}) },
+        settings: {
+          ...DEFAULT_APP_SETTINGS,
+          ...(raw.settings ?? {}),
+          rdpAutoSyncMaxMB: normalizeRdpAutoSyncMaxMB(
+            raw.settings?.rdpAutoSyncMaxMB ?? DEFAULT_APP_SETTINGS.rdpAutoSyncMaxMB
+          )
+        },
         transferHistory: raw.transferHistory ?? [],
         connectionLogs: raw.connectionLogs ?? []
       }
@@ -219,6 +226,33 @@ export class HavenStore {
     sorted[idx] = sorted[targetIdx]
     sorted[targetIdx] = temp
     sorted.forEach((p, i) => {
+      const ref = this.data.profiles.find((item) => item.id === p.id)
+      if (ref) ref.sortOrder = i
+    })
+    this.persist()
+  }
+
+  reorderProfiles(orderedIds: string[]): void {
+    const current = this.getProfiles()
+    const byId = new Map(current.map((p) => [p.id, p]))
+    const seen = new Set<string>()
+    const nextOrder: ConnectionProfile[] = []
+
+    for (const id of orderedIds) {
+      const profile = byId.get(id)
+      if (profile && !seen.has(id)) {
+        seen.add(id)
+        nextOrder.push(profile)
+      }
+    }
+    for (const profile of current) {
+      if (!seen.has(profile.id)) {
+        seen.add(profile.id)
+        nextOrder.push(profile)
+      }
+    }
+
+    nextOrder.forEach((p, i) => {
       const ref = this.data.profiles.find((item) => item.id === p.id)
       if (ref) ref.sortOrder = i
     })
@@ -340,6 +374,9 @@ export class HavenStore {
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     const { appLockHash: _h, appLockSalt: _s, ...safePatch } = patch
+    if (safePatch.rdpAutoSyncMaxMB !== undefined) {
+      safePatch.rdpAutoSyncMaxMB = normalizeRdpAutoSyncMaxMB(safePatch.rdpAutoSyncMaxMB)
+    }
     this.data.settings = { ...this.data.settings, ...safePatch }
     this.persist()
     return this.getSettings()

@@ -126,6 +126,19 @@ export interface AppSettings {
   appLockSalt?: string | null
 }
 
+export const RDP_AUTO_SYNC_PRESETS_MB = [0, 50, 100, 256] as const
+export const RDP_AUTO_SYNC_DEFAULT_MB = 50
+export const RDP_AUTO_SYNC_MAX_MB = 256
+
+export function normalizeRdpAutoSyncMaxMB(value: unknown): number {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return RDP_AUTO_SYNC_DEFAULT_MB
+  if (num <= 0) return 0
+  if (num <= 50) return 50
+  if (num <= 100) return 100
+  return RDP_AUTO_SYNC_MAX_MB
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'DARK',
   languageMode: 'SYSTEM',
@@ -140,7 +153,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sftpShowHidden: false,
   sftpFavoriteDirs: {},
   sftpLastPaths: {},
-  rdpAutoSyncMaxMB: 100,
+  rdpAutoSyncMaxMB: RDP_AUTO_SYNC_DEFAULT_MB,
   appLockEnabled: false,
   appLockTimeout: 'FIVE_MINUTES',
   appLockHash: null,

@@ -12,9 +12,9 @@ import {
   unlockCallback,
   type FileInfo
 } from '@devolutions/iron-remote-desktop-rdp'
-import type { RdpClipboardFileDescriptor } from '@shared/types'
+import { RDP_AUTO_SYNC_DEFAULT_MB, type RdpClipboardFileDescriptor } from '@shared/types'
 
-export const RDP_AUTO_SYNC_MAX_BYTES = 100 * 1024 * 1024 // 100 MB
+export const RDP_AUTO_SYNC_MAX_BYTES = RDP_AUTO_SYNC_DEFAULT_MB * 1024 * 1024 // 50 MB
 export const RDP_AUTO_SYNC_MAX_ITEMS = 500
 
 const DOWNLOAD_CHUNK_SIZE = 64 * 1024

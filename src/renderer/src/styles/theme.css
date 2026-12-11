@@ -436,6 +436,52 @@ pre,
   border-color: var(--outline);
   background: var(--surface-variant);
 }
+.card-draggable {
+  cursor: grab;
+  touch-action: none;
+}
+.card-draggable:active {
+  cursor: grabbing;
+}
+.card-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+  flex-shrink: 0;
+  margin-top: 3px;
+  transition: color 0.15s;
+}
+.card-draggable:hover .card-drag-handle {
+  color: var(--text-muted);
+}
+.card-drag-placeholder {
+  border-style: dashed;
+  border-color: var(--outline);
+  background: var(--surface-variant);
+  opacity: 0.45;
+  box-shadow: none !important;
+  transition: opacity 0.18s ease;
+}
+.card-drag-placeholder > * {
+  visibility: hidden;
+}
+@keyframes cardLiftShadow {
+  from {
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  }
+  to {
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.36);
+  }
+}
+.card-drag-overlay {
+  background: var(--surface-variant);
+  border-color: var(--outline);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.36);
+  animation: cardLiftShadow 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  opacity: 1;
+  transition: none;
+  will-change: transform;
+}
 
 .chip-bar {
   display: flex;

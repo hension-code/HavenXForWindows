@@ -10,6 +10,7 @@ import {
 } from '../src/main/storage/backup'
 import { HavenStore, type SecretCipher } from '../src/main/storage/store'
 import { generateSshKeyPair, importSshPrivateKey } from '../src/main/ssh/keyService'
+import { moveVisibleItemInOrder } from '../src/shared/profileOrder'
 
 const tempDirs: string[] = []
 
@@ -103,6 +104,11 @@ describe('HavenStore encryption & app lock', () => {
     store.setAppLockPassword('unlock-me-123')
     expect(store.verifyAppLockPassword('unlock-me-123')).toBe(true)
     expect(store.verifyAppLockPassword('wrong-password')).toBe(false)
+
+    // RDP 自动同步阈值默认 50 MB，上限 256 MB
+    expect(store.getSettings().rdpAutoSyncMaxMB).toBe(50)
+    expect(store.updateSettings({ rdpAutoSyncMaxMB: 1024 }).rdpAutoSyncMaxMB).toBe(256)
+    expect(store.updateSettings({ rdpAutoSyncMaxMB: 0 }).rdpAutoSyncMaxMB).toBe(0)
   })
 })
 
@@ -181,5 +187,84 @@ describe('HAVEN_BACKUP_V1 Compatibility', () => {
     expect(target.getKnownHosts()[0].fingerprint).toBe('SHA256:testfp')
     expect(target.getSettings().terminalColorScheme).toBe('DRACULA')
     expect(target.getSettings().terminalFontSize).toBe(16)
+  })
+})
+
+describe('Profile Drag Reordering', () => {
+  it('persists arbitrary profile order via reorderProfiles and tolerates partial/unknown IDs', () => {
+    const { store, filePath } = makeTempStore()
+    const makeProfile = (id: string, sortOrder: number) => ({
+      id,
+      label: id.toUpperCase(),
+      host: '10.0.0.1',
+      port: 22,
+      username: 'root',
+      sshPassword: null,
+      authType: 'PASSWORD' as const,
+      keyId: null,
+      colorTag: 0,
+      lastConnected: null,
+      sortOrder,
+      connectionType: 'SSH' as const,
+      jumpProfileId: null,
+      sshOptions: null,
+      vncPort: 5900,
+      vncPassword: null,
+      vncSshForward: true,
+      sessionManager: null,
+      rdpPort: 3389,
+      rdpUsername: null,
+      rdpDomain: null,
+      rdpPassword: null,
+      rdpSshForward: false,
+      rdpSshProfileId: null
+    })
+
+    store.saveProfile(makeProfile('p1', 0))
+    store.saveProfile(makeProfile('p2', 1))
+    store.saveProfile(makeProfile('p3', 2))
+    store.saveProfile(makeProfile('p4', 3))
+
+    store.reorderProfiles(['p3', 'p1', 'p4', 'p2'])
+    expect(store.getProfiles().map((p) => [p.id, p.sortOrder])).toEqual([
+      ['p3', 0],
+      ['p1', 1],
+      ['p4', 2],
+      ['p2', 3]
+    ])
+
+    // 重新从磁盘加载验证持久化
+    const reloaded = new HavenStore(filePath, { encrypt: (v) => v, decrypt: (v) => v })
+    expect(reloaded.getProfiles().map((p) => p.id)).toEqual(['p3', 'p1', 'p4', 'p2'])
+
+    // 传入部分 ID、重复 ID 和不存在的 ID 时不丢失数据且保持剩余项原顺序
+    reloaded.reorderProfiles(['unknown', 'p2', 'p2', 'p4'])
+    expect(reloaded.getProfiles().map((p) => [p.id, p.sortOrder])).toEqual([
+      ['p2', 0],
+      ['p4', 1],
+      ['p3', 2],
+      ['p1', 3]
+    ])
+  })
+
+  it('reorders visible subset while preserving hidden item slots', () => {
+    const all = ['ssh-1', 'rdp-1', 'ssh-2', 'vnc-1', 'ssh-3']
+    const visible = ['ssh-1', 'ssh-2', 'ssh-3']
+
+    expect(moveVisibleItemInOrder(all, visible, 'ssh-3', 'ssh-1')).toEqual([
+      'ssh-3',
+      'rdp-1',
+      'ssh-1',
+      'vnc-1',
+      'ssh-2'
+    ])
+    expect(moveVisibleItemInOrder(all, visible, 'ssh-1', 'ssh-3')).toEqual([
+      'ssh-2',
+      'rdp-1',
+      'ssh-3',
+      'vnc-1',
+      'ssh-1'
+    ])
+    expect(moveVisibleItemInOrder(all, visible, 'ssh-2', 'ssh-2')).toEqual(all)
   })
 })

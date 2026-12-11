@@ -37,10 +37,12 @@ import {
   VolumeX,
   X
 } from 'lucide-react'
-import type {
-  RdpClipboardFileDescriptor,
-  RdpLocalClipboardFilesSnapshot,
-  RdpSessionInfo
+import {
+  normalizeRdpAutoSyncMaxMB,
+  RDP_AUTO_SYNC_MAX_MB,
+  type RdpClipboardFileDescriptor,
+  type RdpLocalClipboardFilesSnapshot,
+  type RdpSessionInfo
 } from '@shared/types'
 import { useApp } from '../context/AppContext'
 import {
@@ -252,8 +254,8 @@ export const RdpCanvasView: React.FC<{
   visible: boolean
 }> = ({ session, visible }) => {
   const { snapshot, t, pushToast, promptDialog } = useApp()
-  const rdpAutoSyncMaxMBRef = useRef(snapshot.settings.rdpAutoSyncMaxMB ?? 100)
-  rdpAutoSyncMaxMBRef.current = snapshot.settings.rdpAutoSyncMaxMB ?? 100
+  const rdpAutoSyncMaxMBRef = useRef(normalizeRdpAutoSyncMaxMB(snapshot.settings.rdpAutoSyncMaxMB))
+  rdpAutoSyncMaxMBRef.current = normalizeRdpAutoSyncMaxMB(snapshot.settings.rdpAutoSyncMaxMB)
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const mountedElRef = useRef<IronRemoteDesktopElement | null>(null)
@@ -660,9 +662,9 @@ export const RdpCanvasView: React.FC<{
               // 启用原生桌面 RDP 剪贴板文件传输（支持本地 ↔ 远程直接 Ctrl+C / Ctrl+V）
               const provider = new NativeRdpFileTransferProvider({
                 getAutoSyncMaxBytes: () => {
-                  const mb = Number(rdpAutoSyncMaxMBRef.current)
-                  if (!Number.isFinite(mb) || mb <= 0) return 0
-                  return Math.min(2048, mb) * 1024 * 1024
+                  const mb = normalizeRdpAutoSyncMaxMB(rdpAutoSyncMaxMBRef.current)
+                  if (mb <= 0) return 0
+                  return Math.min(RDP_AUTO_SYNC_MAX_MB, mb) * 1024 * 1024
                 },
                 onRemoteFilesOffer: (offer) => {
                   if (disposed) return

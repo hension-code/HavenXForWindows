@@ -37,6 +37,7 @@ export interface HavenApi {
   saveProfile: (profile: ConnectionProfile) => Promise<HavenStoreSnapshot>
   deleteProfile: (id: string) => Promise<HavenStoreSnapshot>
   reorderProfile: (id: string, direction: 'up' | 'down') => Promise<HavenStoreSnapshot>
+  reorderProfiles: (orderedIds: string[]) => Promise<HavenStoreSnapshot>
   discoverLanHosts: () => Promise<DiscoveredHost[]>
   importSshConfig: (useDefaultPath: boolean) => Promise<{ cancelled: boolean; importedCount: number; skippedCount: number }>
   clearConnectionLogs: () => Promise<HavenStoreSnapshot>
@@ -222,6 +223,7 @@ const api: HavenApi = {
   saveProfile: (profile) => ipcRenderer.invoke('store:save-profile', profile),
   deleteProfile: (id) => ipcRenderer.invoke('store:delete-profile', id),
   reorderProfile: (id, direction) => ipcRenderer.invoke('store:reorder-profile', id, direction),
+  reorderProfiles: (orderedIds) => ipcRenderer.invoke('store:reorder-profiles', orderedIds),
   discoverLanHosts: () => ipcRenderer.invoke('network:discover-lan'),
   importSshConfig: (useDefaultPath) => ipcRenderer.invoke('ssh:import-config', useDefaultPath),
   clearConnectionLogs: () => ipcRenderer.invoke('store:clear-connection-logs'),

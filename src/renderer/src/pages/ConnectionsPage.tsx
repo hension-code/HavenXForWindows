@@ -1,12 +1,11 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown,
   ArrowRightLeft,
-  ArrowUp,
   Cable,
   FileDown,
   Folder,
   GitBranch,
+  GripVertical,
   KeyRound,
   LayoutGrid,
   Monitor,
@@ -18,6 +17,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import { moveVisibleItemInOrder } from '@shared/profileOrder'
 import { PROFILE_COLOR_TAGS } from '@shared/themes'
 import type {
   AuthType,
@@ -90,6 +90,31 @@ export const ConnectionsPage: React.FC = () => {
   const [forwardProfile, setForwardProfile] = useState<ConnectionProfile | null>(null)
   const [deployProfile, setDeployProfile] = useState<ConnectionProfile | null>(null)
   const [discoveryOpen, setDiscoveryOpen] = useState(false)
+  const [activeDrag, setActiveDrag] = useState<{
+    profileId: string
+    width: number
+    height: number
+    offsetX: number
+    offsetY: number
+    clientX: number
+    clientY: number
+  } | null>(null)
+  const [dragOrderIds, setDragOrderIds] = useState<string[] | null>(null)
+  const dragOrderIdsRef = useRef<string[] | null>(null)
+  const lastSwapRef = useRef<{ targetId: string; at: number } | null>(null)
+  const dragOverlayRef = useRef<HTMLDivElement | null>(null)
+  const dragPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const cardGridRef = useRef<HTMLDivElement | null>(null)
+  const flipRectsRef = useRef<Map<string, { left: number; top: number }> | null>(null)
+  const flipCleanupsRef = useRef<Array<() => void>>([])
+  const settleTimerRef = useRef<number | null>(null)
+  const flushSettleRef = useRef<(() => void) | null>(null)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  const filteredIdsRef = useRef<string[]>([])
+  const snapshotIdsRef = useRef<string[]>([])
+  const viewModeRef = useRef<'cards' | 'tree'>('cards')
+  const treeParentMapRef = useRef<Map<string, string | null>>(new Map())
 
   const sshProfiles = useMemo(
     () => snapshot.profiles.filter((p) => p.connectionType === 'SSH'),
@@ -102,9 +127,28 @@ export const ConnectionsPage: React.FC = () => {
     return map
   }, [snapshot.profiles])
 
+  const orderedProfiles = useMemo(() => {
+    if (!dragOrderIds) return snapshot.profiles
+    const result: ConnectionProfile[] = []
+    const seen = new Set<string>()
+    for (const id of dragOrderIds) {
+      const prof = profileMap.get(id)
+      if (prof && !seen.has(id)) {
+        seen.add(id)
+        result.push(prof)
+      }
+    }
+    for (const prof of snapshot.profiles) {
+      if (!seen.has(prof.id)) {
+        result.push(prof)
+      }
+    }
+    return result
+  }, [dragOrderIds, profileMap, snapshot.profiles])
+
   const filtered = useMemo(() => {
     const q = searchText.trim().toLowerCase()
-    return snapshot.profiles.filter((p) => {
+    return orderedProfiles.filter((p) => {
       if (filterType !== 'ALL' && p.connectionType !== filterType) return false
       if (!q) return true
       return (
@@ -114,7 +158,7 @@ export const ConnectionsPage: React.FC = () => {
         (p.smbShare ?? '').toLowerCase().includes(q)
       )
     })
-  }, [snapshot.profiles, filterType, searchText])
+  }, [orderedProfiles, filterType, searchText])
 
   // 构造跳板树（按 jumpProfileId 归组）
   const treeItems = useMemo(() => {
@@ -163,12 +207,330 @@ export const ConnectionsPage: React.FC = () => {
     setSnapshot(snap)
   }
 
-  const handleReorder = async (id: string, dir: 'up' | 'down'): Promise<void> => {
-    const snap = await window.havenApi.reorderProfile(id, dir)
-    setSnapshot(snap)
+  snapshotIdsRef.current = snapshot.profiles.map((p) => p.id)
+  viewModeRef.current = viewMode
+  filteredIdsRef.current =
+    viewMode === 'tree' ? treeItems.map((item) => item.profile.id) : filtered.map((p) => p.id)
+  const visibleIdSet = new Set(filtered.map((p) => p.id))
+  const nextParentMap = new Map<string, string | null>()
+  for (const p of filtered) {
+    nextParentMap.set(p.id, p.jumpProfileId && visibleIdSet.has(p.jumpProfileId) ? p.jumpProfileId : null)
+  }
+  treeParentMapRef.current = nextParentMap
+
+  const captureCardRects = (): void => {
+    const grid = cardGridRef.current
+    if (!grid) return
+    const rects = new Map<string, { left: number; top: number }>()
+    grid.querySelectorAll<HTMLElement>('[data-card-id]').forEach((el) => {
+      const id = el.dataset.cardId
+      if (!id) return
+      const r = el.getBoundingClientRect()
+      rects.set(id, { left: r.left, top: r.top })
+    })
+    flipRectsRef.current = rects
   }
 
-  const renderProfileCard = (p: ConnectionProfile, depth = 0): React.ReactNode => {
+  useLayoutEffect(() => {
+    const prevRects = flipRectsRef.current
+    const grid = cardGridRef.current
+    if (!prevRects || !grid) return
+    flipRectsRef.current = null
+
+    for (const fn of flipCleanupsRef.current) fn()
+    flipCleanupsRef.current = []
+
+    const moving: Array<{ el: HTMLElement; dx: number; dy: number }> = []
+    grid.querySelectorAll<HTMLElement>('[data-card-id]').forEach((el) => {
+      const id = el.dataset.cardId
+      if (!id || id === activeDrag?.profileId) return
+      const prev = prevRects.get(id)
+      if (!prev) return
+      el.style.transition = 'none'
+      el.style.transform = ''
+      const next = el.getBoundingClientRect()
+      const dx = prev.left - next.left
+      const dy = prev.top - next.top
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`
+        moving.push({ el, dx, dy })
+      }
+    })
+
+    if (moving.length === 0) return
+    // 强制一次回流，确保浏览器提交倒置起点后再启动平滑过渡
+    void grid.offsetWidth
+
+    for (const { el } of moving) {
+      el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)'
+      el.style.transform = 'translate3d(0, 0, 0)'
+      let done = false
+      const clear = (): void => {
+        if (done) return
+        done = true
+        el.removeEventListener('transitionend', onEnd)
+        window.clearTimeout(timer)
+        el.style.transition = ''
+        el.style.transform = ''
+      }
+      const onEnd = (ev: TransitionEvent): void => {
+        if (ev.propertyName === 'transform') clear()
+      }
+      el.addEventListener('transitionend', onEnd)
+      const timer = window.setTimeout(clear, 280)
+      flipCleanupsRef.current.push(clear)
+    }
+  }, [dragOrderIds, activeDrag?.profileId])
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      flushSettleRef.current?.()
+      for (const fn of flipCleanupsRef.current) fn()
+      flipCleanupsRef.current = []
+    }
+  }, [])
+
+  const commitCardOrder = (finalIds: string[] | null): void => {
+    if (!finalIds) return
+    const originalIds = snapshotIdsRef.current
+    const changed =
+      finalIds.length === originalIds.length &&
+      finalIds.some((id, idx) => id !== originalIds[idx])
+    if (!changed) return
+
+    // 乐观更新本地快照，避免等待 IPC 时卡片闪回原位
+    setSnapshot((prev) => {
+      const byId = new Map(prev.profiles.map((p) => [p.id, p]))
+      const reordered: ConnectionProfile[] = []
+      const seen = new Set<string>()
+      for (const id of finalIds) {
+        const prof = byId.get(id)
+        if (prof && !seen.has(id)) {
+          seen.add(id)
+          reordered.push({ ...prof, sortOrder: reordered.length })
+        }
+      }
+      for (const prof of prev.profiles) {
+        if (!seen.has(prof.id)) {
+          reordered.push({ ...prof, sortOrder: reordered.length })
+        }
+      }
+      return { ...prev, profiles: reordered }
+    })
+
+    void window.havenApi.reorderProfiles(finalIds).then((snap) => {
+      setSnapshot(snap)
+    })
+  }
+
+  const handleCardPointerDown = (e: React.PointerEvent<HTMLDivElement>, profileId: string): void => {
+    if (e.button !== 0) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, input, select, textarea, a')) return
+
+    // 若上一张卡片仍在落位过渡动画中，先立即落位提交
+    flushSettleRef.current?.()
+
+    const cardEl = e.currentTarget
+    const rect = cardEl.getBoundingClientRect()
+    const startX = e.clientX
+    const startY = e.clientY
+    const offsetX = startX - rect.left
+    const offsetY = startY - rect.top
+    const pointerId = e.pointerId
+    let started = false
+
+    const cleanup = (): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('blur', onCancel)
+      document.body.style.cursor = ''
+      dragCleanupRef.current = null
+    }
+
+    const finishDrag = (commit: boolean): void => {
+      cleanup()
+      const finalIds = dragOrderIdsRef.current
+      dragOrderIdsRef.current = null
+      lastSwapRef.current = null
+
+      const finalize = (): void => {
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current)
+          settleTimerRef.current = null
+        }
+        flushSettleRef.current = null
+        setActiveDrag(null)
+        setDragOrderIds(null)
+        if (commit) {
+          commitCardOrder(finalIds)
+        }
+      }
+
+      if (!started) {
+        finalize()
+        return
+      }
+
+      const overlayEl = dragOverlayRef.current
+      const placeholderEl = cardGridRef.current?.querySelector<HTMLElement>(
+        `[data-card-id="${CSS.escape(profileId)}"]`
+      )
+
+      if (commit && overlayEl && placeholderEl) {
+        const targetRect = placeholderEl.getBoundingClientRect()
+        dragPosRef.current = {
+          x: targetRect.left + offsetX,
+          y: targetRect.top + offsetY
+        }
+        overlayEl.style.transition =
+          'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease'
+        overlayEl.style.transform = `translate3d(${targetRect.left}px, ${targetRect.top}px, 0) scale(1)`
+        overlayEl.style.boxShadow = '0 0 0 rgba(0, 0, 0, 0)'
+        flushSettleRef.current = finalize
+        settleTimerRef.current = window.setTimeout(finalize, 200)
+        return
+      }
+
+      if (!commit) {
+        captureCardRects()
+      }
+      finalize()
+    }
+
+    const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+
+      if (!started) {
+        if (Math.hypot(dx, dy) < 6) return
+        started = true
+        const initialIds = [...snapshotIdsRef.current]
+        dragOrderIdsRef.current = initialIds
+        lastSwapRef.current = null
+        dragPosRef.current = { x: ev.clientX, y: ev.clientY }
+        document.body.style.cursor = 'grabbing'
+        setDragOrderIds(initialIds)
+        setActiveDrag({
+          profileId,
+          width: rect.width,
+          height: rect.height,
+          offsetX,
+          offsetY,
+          clientX: ev.clientX,
+          clientY: ev.clientY
+        })
+      }
+
+      dragPosRef.current = { x: ev.clientX, y: ev.clientY }
+      if (dragOverlayRef.current) {
+        const x = ev.clientX - offsetX
+        const y = ev.clientY - offsetY
+        dragOverlayRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.02)`
+      }
+
+      // 靠近滚动容器上下边缘时自动轻柔滚动
+      const scrollEl = scrollContainerRef.current
+      if (scrollEl) {
+        const scrollRect = scrollEl.getBoundingClientRect()
+        const edge = 56
+        if (ev.clientY < scrollRect.top + edge) {
+          scrollEl.scrollTop -= 12
+        } else if (ev.clientY > scrollRect.bottom - edge) {
+          scrollEl.scrollTop += 12
+        }
+      }
+
+      const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null
+      const targetCard = under?.closest<HTMLElement>('[data-card-id]')
+      let targetId = targetCard?.dataset.cardId
+      if (!targetId || targetId === profileId) return
+
+      if (viewModeRef.current === 'tree') {
+        const parentMap = treeParentMapRef.current
+        const sourceParent = parentMap.get(profileId) ?? null
+        let targetParent = parentMap.get(targetId) ?? null
+        if (sourceParent !== targetParent) {
+          if (sourceParent === null) {
+            // 拖动根节点经过某子树节点时，上溯至该子树根节点整体让位
+            const visited = new Set<string>()
+            while (targetParent !== null && !visited.has(targetParent)) {
+              visited.add(targetParent)
+              targetId = targetParent
+              targetParent = parentMap.get(targetId) ?? null
+            }
+            if (targetId === profileId) return
+          } else {
+            // 子节点仅在同跳板机下的兄弟间排序
+            return
+          }
+        }
+      }
+
+      const now = Date.now()
+      if (
+        lastSwapRef.current &&
+        lastSwapRef.current.targetId === targetId &&
+        now - lastSwapRef.current.at < 200
+      ) {
+        return
+      }
+
+      const currentAllIds = dragOrderIdsRef.current ?? snapshotIdsRef.current
+      const currentVisibleIds = filteredIdsRef.current
+      const nextAllIds = moveVisibleItemInOrder(currentAllIds, currentVisibleIds, profileId, targetId)
+      const changed = nextAllIds.some((id, idx) => id !== currentAllIds[idx])
+      if (changed) {
+        captureCardRects()
+        dragOrderIdsRef.current = nextAllIds
+        lastSwapRef.current = { targetId, at: now }
+        setDragOrderIds(nextAllIds)
+      }
+    }
+
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return
+      finishDrag(started)
+    }
+
+    const onCancel = (): void => {
+      finishDrag(false)
+    }
+
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        finishDrag(false)
+      }
+    }
+
+    dragCleanupRef.current?.()
+    dragCleanupRef.current = cleanup
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('blur', onCancel)
+  }
+
+  const canDragCards = filtered.length > 1
+
+  const renderProfileCard = (
+    p: ConnectionProfile,
+    depth = 0,
+    overlay?: {
+      width: number
+      height: number
+      offsetX: number
+      offsetY: number
+      clientX: number
+      clientY: number
+    }
+  ): React.ReactNode => {
     const color = PROFILE_COLOR_TAGS[p.colorTag % PROFILE_COLOR_TAGS.length]
     const jumpHost = p.jumpProfileId ? profileMap.get(p.jumpProfileId) : undefined
     const forwardCount = snapshot.portForwards.filter(
@@ -184,20 +546,40 @@ export const ConnectionsPage: React.FC = () => {
             : p.useEternalTerminal
               ? p.etPort || 2022
               : p.port || 22
+    const isPlaceholder = !overlay && activeDrag?.profileId === p.id
 
     return (
       <div
-        key={p.id}
-        className="card card-hover"
+        key={overlay ? `drag-overlay-${p.id}` : p.id}
+        ref={overlay ? dragOverlayRef : undefined}
+        data-card-id={overlay ? undefined : p.id}
+        className={
+          overlay
+            ? 'card card-drag-overlay'
+            : `card card-hover${canDragCards ? ' card-draggable' : ''}${isPlaceholder ? ' card-drag-placeholder' : ''}`
+        }
         style={{
           borderLeft: `3px solid ${color}`,
-          marginLeft: depth > 0 ? depth * 28 : 0,
+          marginLeft: !overlay && depth > 0 ? depth * 28 : 0,
           display: 'flex',
           flexDirection: 'column',
           gap: 10,
-          cursor: 'pointer'
+          cursor: overlay ? 'grabbing' : canDragCards ? undefined : 'pointer',
+          ...(overlay
+            ? {
+                position: 'fixed',
+                left: 0,
+                top: 0,
+                width: overlay.width,
+                minHeight: overlay.height,
+                transform: `translate3d(${dragPosRef.current.x - overlay.offsetX}px, ${dragPosRef.current.y - overlay.offsetY}px, 0) scale(1.02)`,
+                zIndex: 1200,
+                pointerEvents: 'none'
+              }
+            : undefined)
         }}
-        onDoubleClick={() => void connectProfileDefault(p)}
+        onPointerDown={!overlay && canDragCards ? (e) => handleCardPointerDown(e, p.id) : undefined}
+        onDoubleClick={overlay ? undefined : () => void connectProfileDefault(p)}
       >
         <div
           style={{
@@ -207,63 +589,56 @@ export const ConnectionsPage: React.FC = () => {
             gap: 8
           }}
         >
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <span
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, minWidth: 0, flex: 1 }}>
+            {canDragCards && (
+              <span className="card-drag-handle" title={t.dragToReorder}>
+                <GripVertical size={14} />
+              </span>
+            )}
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 14.5,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  {p.label}
+                </span>
+                <span className={`badge badge-${p.connectionType.toLowerCase()}`}>
+                  {p.connectionType}
+                </span>
+                {p.connectionType === 'SSH' && p.useMosh && (
+                  <span className="badge badge-mosh">MOSH</span>
+                )}
+                {p.connectionType === 'SSH' && p.useEternalTerminal && (
+                  <span className="badge badge-et">ET</span>
+                )}
+              </div>
+              <div
+                className="mono"
                 style={{
-                  fontWeight: 600,
-                  fontSize: 14.5,
+                  fontSize: 12,
+                  color: 'var(--text-muted)',
+                  marginTop: 3,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap'
                 }}
               >
-                {p.label}
-              </span>
-              <span className={`badge badge-${p.connectionType.toLowerCase()}`}>
-                {p.connectionType}
-              </span>
-              {p.connectionType === 'SSH' && p.useMosh && (
-                <span className="badge badge-mosh">MOSH</span>
-              )}
-              {p.connectionType === 'SSH' && p.useEternalTerminal && (
-                <span className="badge badge-et">ET</span>
-              )}
-            </div>
-            <div
-              className="mono"
-              style={{
-                fontSize: 12,
-                color: 'var(--text-muted)',
-                marginTop: 3,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap'
-              }}
-            >
-              {p.connectionType === 'SMB'
-                ? `\\\\${p.host}:${displayPort}\\${p.smbShare || '?'}`
-                : p.connectionType === 'RDP'
-                  ? `${p.rdpUsername ? `${p.rdpDomain ? `${p.rdpDomain}\\` : ''}${p.rdpUsername}@` : ''}${p.host}:${displayPort}`
-                  : `${p.username ? `${p.username}@` : ''}${p.host}:${displayPort}`}
+                {p.connectionType === 'SMB'
+                  ? `\\\\${p.host}:${displayPort}\\${p.smbShare || '?'}`
+                  : p.connectionType === 'RDP'
+                    ? `${p.rdpUsername ? `${p.rdpDomain ? `${p.rdpDomain}\\` : ''}${p.rdpUsername}@` : ''}${p.host}:${displayPort}`
+                    : `${p.username ? `${p.username}@` : ''}${p.host}:${displayPort}`}
+              </div>
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: 2 }} onClick={(e) => e.stopPropagation()}>
-            <button
-              className="btn btn-ghost btn-icon"
-              title={t.moveUp}
-              onClick={() => void handleReorder(p.id, 'up')}
-            >
-              <ArrowUp size={13} />
-            </button>
-            <button
-              className="btn btn-ghost btn-icon"
-              title={t.moveDown}
-              onClick={() => void handleReorder(p.id, 'down')}
-            >
-              <ArrowDown size={13} />
-            </button>
             <button
               className="btn btn-ghost btn-icon"
               title={t.edit}
@@ -484,16 +859,27 @@ export const ConnectionsPage: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="page-scroll">
+        <div ref={scrollContainerRef} className="page-scroll">
           {viewMode === 'cards' ? (
-            <div className="card-grid">{filtered.map((p) => renderProfileCard(p, 0))}</div>
+            <div ref={cardGridRef} className="card-grid">
+              {filtered.map((p) => renderProfileCard(p, 0))}
+            </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 880 }}>
+            <div
+              ref={cardGridRef}
+              style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 880 }}
+            >
               {treeItems.map(({ profile, depth }) => renderProfileCard(profile, depth))}
             </div>
           )}
         </div>
       )}
+
+      {activeDrag &&
+        (() => {
+          const draggingProfile = profileMap.get(activeDrag.profileId)
+          return draggingProfile ? renderProfileCard(draggingProfile, 0, activeDrag) : null
+        })()}
 
       {editingProfile && (
         <ConnectionEditModal

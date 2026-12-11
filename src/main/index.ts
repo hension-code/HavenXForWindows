@@ -342,6 +342,11 @@ function registerIpcHandlers(): void {
     rebuildTrayMenu()
     return store.getSnapshot()
   })
+  ipcMain.handle('store:reorder-profiles', (_e, orderedIds: string[]) => {
+    store.reorderProfiles(orderedIds)
+    rebuildTrayMenu()
+    return store.getSnapshot()
+  })
   ipcMain.handle('network:discover-lan', () => discoverLanHosts())
   ipcMain.handle('ssh:import-config', async (_e, useDefaultPath: boolean) => {
     const defaultConfigPath = join(homedir(), '.ssh', 'config')
