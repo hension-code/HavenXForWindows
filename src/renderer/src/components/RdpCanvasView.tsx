@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import '@devolutions/iron-remote-desktop'
-import type { FileTransferProvider, IronError, UserInteraction } from '@devolutions/iron-remote-desktop'
+import type { IronError, UserInteraction } from '@devolutions/iron-remote-desktop'
 import {
   audioPlayback,
   Backend,
@@ -12,13 +12,11 @@ import {
   enableCredssp,
   enableStandardRdpSecurity,
   gfxH264,
-  init as initRdpWasm,
-  RdpFileTransferProvider,
-  type FileInfo,
-  type TransferProgress
+  init as initRdpWasm
 } from '@devolutions/iron-remote-desktop-rdp'
 import {
   AlertCircle,
+  CheckCircle2,
   ChevronDown,
   Clipboard,
   Command,
@@ -39,8 +37,17 @@ import {
   VolumeX,
   X
 } from 'lucide-react'
-import type { RdpSessionInfo } from '@shared/types'
+import type {
+  RdpClipboardFileDescriptor,
+  RdpLocalClipboardFilesSnapshot,
+  RdpSessionInfo
+} from '@shared/types'
 import { useApp } from '../context/AppContext'
+import {
+  NativeRdpFileTransferProvider,
+  type NativeTransferProgress,
+  type RemoteFilesOffer
+} from './nativeRdpFileTransfer'
 import { RdpAudioPlayer } from './rdpAudioPlayer'
 
 // 全局仅初始化一次 IronRDP WASM 运行时
@@ -65,17 +72,13 @@ interface IronRemoteDesktopElement extends HTMLElement {
 type RdpSecurityMode = 'nla' | 'tls' | 'rdp'
 
 interface RemoteFileItem {
-  info: FileInfo
+  info: RdpClipboardFileDescriptor
   index: number
 }
 
-interface ActiveTransferIndicator {
-  direction: 'upload' | 'download'
-  fileName: string
-  percentage: number
-  bytesTransferred: number
-  totalBytes: number
-}
+type ClipBannerState =
+  | { kind: 'ready'; count: number }
+  | { kind: 'large-offer'; offer: RemoteFilesOffer }
 
 const SCREEN_SCALE_FIT = 1
 const SCREEN_SCALE_REAL = 3
@@ -248,13 +251,15 @@ export const RdpCanvasView: React.FC<{
   session: RdpSessionInfo
   visible: boolean
 }> = ({ session, visible }) => {
-  const { t, pushToast, promptDialog } = useApp()
+  const { snapshot, t, pushToast, promptDialog } = useApp()
+  const rdpAutoSyncMaxMBRef = useRef(snapshot.settings.rdpAutoSyncMaxMB ?? 100)
+  rdpAutoSyncMaxMBRef.current = snapshot.settings.rdpAutoSyncMaxMB ?? 100
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const mountedElRef = useRef<IronRemoteDesktopElement | null>(null)
   const uiRef = useRef<UserInteraction | null>(null)
   const audioRef = useRef<RdpAudioPlayer | null>(null)
-  const fileTransferRef = useRef<RdpFileTransferProvider | null>(null)
+  const fileTransferRef = useRef<NativeRdpFileTransferProvider | null>(null)
   const resizeTimerRef = useRef<number | null>(null)
   const fitWindowRef = useRef(true)
   const connectedRef = useRef(false)
@@ -264,7 +269,10 @@ export const RdpCanvasView: React.FC<{
   const forcePromptCredsRef = useRef(false)
   const proxyErrorRef = useRef<string | undefined>(session.error)
   proxyErrorRef.current = session.error
-  const pendingUploadPasteRef = useRef<'none' | 'drop' | 'picker'>('none')
+  const nativeClipSupportedRef = useRef(false)
+  const lastSyncedLocalSeqRef = useRef(-1)
+  const readyBannerTimerRef = useRef<number | null>(null)
+  const uploadClearTimerRef = useRef<number | null>(null)
   const dragDepthRef = useRef(0)
 
   const [fitWindow, setFitWindow] = useState(true)
@@ -286,11 +294,12 @@ export const RdpCanvasView: React.FC<{
   const [promptingCreds, setPromptingCreds] = useState(false)
   const [shortcutsMenuOpen, setShortcutsMenuOpen] = useState(false)
 
-  // 文件传输状态
+  // 文件传输与原生剪贴板同步状态
   const [dragOver, setDragOver] = useState(false)
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false)
   const [remoteFiles, setRemoteFiles] = useState<RemoteFileItem[]>([])
-  const [activeTransfer, setActiveTransfer] = useState<ActiveTransferIndicator | null>(null)
+  const [activeTransfer, setActiveTransfer] = useState<NativeTransferProgress | null>(null)
+  const [clipBanner, setClipBanner] = useState<ClipBannerState | null>(null)
   const [lastSavedPath, setLastSavedPath] = useState<string | null>(null)
   const [hasStagedUpload, setHasStagedUpload] = useState(false)
 
@@ -352,16 +361,77 @@ export const RdpCanvasView: React.FC<{
     [focusRemoteCanvas]
   )
 
-  // 查询当前平台是否支持原生独占键盘钩子
+  // 查询当前平台是否支持原生独占键盘钩子与 Windows 原生文件剪贴板
   useEffect(() => {
     let mounted = true
     void window.havenApi.rdpIsKeyboardGrabSupported().then((supported) => {
       if (mounted) setKeyboardGrabSupported(supported)
     })
+    void window.havenApi.rdpClipIsSupported().then((supported) => {
+      if (mounted) nativeClipSupportedRef.current = supported
+    })
     return () => {
       mounted = false
     }
   }, [])
+
+  const applyLocalClipboardSnapshot = useCallback(
+    (snapshot: RdpLocalClipboardFilesSnapshot) => {
+      const provider = fileTransferRef.current
+      if (!provider || !visibleRef.current || !connectedRef.current) return
+
+      if (snapshot.hasFiles && snapshot.batchId && snapshot.files && snapshot.files.length > 0) {
+        // 本会话刚写入本机剪贴板的远程文件，忽略以防回环（允许切到其他 RDP 标签页时跨会话粘贴）
+        if (snapshot.sourceSessionId === session.sessionId) {
+          return
+        }
+        if (snapshot.seq === lastSyncedLocalSeqRef.current) {
+          return
+        }
+        lastSyncedLocalSeqRef.current = snapshot.seq
+        const ok = provider.announceLocalBatch(snapshot.batchId, snapshot.files)
+        if (ok) {
+          setHasStagedUpload(true)
+        }
+        return
+      }
+
+      if (provider.hasStagedLocalUpload()) {
+        provider.clearLocalBatch()
+        setHasStagedUpload(false)
+        lastSyncedLocalSeqRef.current = snapshot.seq
+        // 本机剪贴板从文件切回文字/图片时，温和触发一次同步避免相同文本被去重缓存忽略
+        if (document.hasFocus()) {
+          void uiRef.current?.sendClipboardData().catch(() => {})
+        }
+      }
+    },
+    [session.sessionId]
+  )
+
+  // 已连接时开启主进程本机剪贴板监听，并订阅变化事件
+  useEffect(() => {
+    if (connState !== 'connected') {
+      void window.havenApi.rdpClipSetMonitoring(session.sessionId, false)
+      return
+    }
+    void window.havenApi.rdpClipSetMonitoring(session.sessionId, true)
+    const unsub = window.havenApi.onRdpLocalClipboardFiles((snapshot) => {
+      applyLocalClipboardSnapshot(snapshot)
+    })
+    return () => {
+      unsub()
+      void window.havenApi.rdpClipSetMonitoring(session.sessionId, false)
+    }
+  }, [applyLocalClipboardSnapshot, connState, session.sessionId])
+
+  // 当本会话变为可见或刚完成连接时，立即拉取一次本机剪贴板快照（支持先复制后连、或跨 RDP 会话粘贴）
+  useEffect(() => {
+    if (!visible || connState !== 'connected') return
+    void window.havenApi.rdpClipGetLocalSnapshot().then((snapshot) => {
+      applyLocalClipboardSnapshot(snapshot)
+    })
+  }, [applyLocalClipboardSnapshot, connState, visible])
 
   // 根据当前视图可见性、连接状态和弹窗状态同步 Windows 独占键盘钩子
   const shouldGrabNow =
@@ -537,12 +607,13 @@ export const RdpCanvasView: React.FC<{
 
     let disposed = false
     let mountedEl: IronRemoteDesktopElement | null = null
-    let ftProvider: RdpFileTransferProvider | null = null
+    let ftProvider: NativeRdpFileTransferProvider | null = null
     const audioPlayer = new RdpAudioPlayer()
     audioPlayer.setMuted(muted)
     audioRef.current = audioPlayer
 
     connectedRef.current = false
+    lastSyncedLocalSeqRef.current = -1
     setConnState('connecting')
     setErrorMessage(null)
     setErrorDiagDetail(null)
@@ -551,6 +622,7 @@ export const RdpCanvasView: React.FC<{
     setSuggestChangeCreds(false)
     setRemoteFiles([])
     setActiveTransfer(null)
+    setClipBanner(null)
     setHasStagedUpload(false)
 
     void (async () => {
@@ -585,85 +657,91 @@ export const RdpCanvasView: React.FC<{
               ui.setKeyboardUnicodeMode(true)
               ui.setScale(fitWindowRef.current ? (SCREEN_SCALE_FIT as never) : (SCREEN_SCALE_REAL as never))
 
-              // 启用 RDP 剪贴板文件传输（CLIPRDR File Transfer）
-              const provider = new RdpFileTransferProvider({
-                chunkSize: 64 * 1024,
-                storageBackend: 'auto'
+              // 启用原生桌面 RDP 剪贴板文件传输（支持本地 ↔ 远程直接 Ctrl+C / Ctrl+V）
+              const provider = new NativeRdpFileTransferProvider({
+                getAutoSyncMaxBytes: () => {
+                  const mb = Number(rdpAutoSyncMaxMBRef.current)
+                  if (!Number.isFinite(mb) || mb <= 0) return 0
+                  return Math.min(2048, mb) * 1024 * 1024
+                },
+                onRemoteFilesOffer: (offer) => {
+                  if (disposed) return
+                  const downloadable: RemoteFileItem[] = []
+                  offer.files.forEach((info, index) => {
+                    if (!info.isDirectory) {
+                      downloadable.push({ info, index })
+                    }
+                  })
+                  setRemoteFiles(downloadable)
+                  setHasStagedUpload(false)
+                  if (readyBannerTimerRef.current !== null) {
+                    window.clearTimeout(readyBannerTimerRef.current)
+                    readyBannerTimerRef.current = null
+                  }
+
+                  if (offer.files.length === 0) {
+                    setClipBanner(null)
+                    return
+                  }
+
+                  // 仅由当前可见会话接管本机剪贴板；日常大小以内静默后台同步并写入 CF_HDROP
+                  if (visibleRef.current && nativeClipSupportedRef.current) {
+                    if (offer.autoSyncEligible) {
+                      setClipBanner(null)
+                      void provider.syncRemoteFilesToLocalClipboard(session.sessionId)
+                    } else {
+                      setClipBanner({ kind: 'large-offer', offer })
+                    }
+                  }
+                },
+                onRemoteSyncComplete: ({ fileCount, totalCount }) => {
+                  if (disposed) return
+                  setActiveTransfer(null)
+                  const count = fileCount > 0 ? fileCount : totalCount
+                  setClipBanner({ kind: 'ready', count })
+                  if (readyBannerTimerRef.current !== null) {
+                    window.clearTimeout(readyBannerTimerRef.current)
+                  }
+                  readyBannerTimerRef.current = window.setTimeout(() => {
+                    readyBannerTimerRef.current = null
+                    if (!disposed) {
+                      setClipBanner((cur) => (cur?.kind === 'ready' ? null : cur))
+                    }
+                  }, 2600)
+                },
+                onDownloadProgress: (p) => {
+                  if (disposed) return
+                  setActiveTransfer(p)
+                },
+                onUploadProgress: (p) => {
+                  if (disposed) return
+                  if (uploadClearTimerRef.current !== null) {
+                    window.clearTimeout(uploadClearTimerRef.current)
+                    uploadClearTimerRef.current = null
+                  }
+                  setActiveTransfer(p)
+                },
+                onUploadComplete: () => {
+                  if (disposed) return
+                  if (uploadClearTimerRef.current !== null) {
+                    window.clearTimeout(uploadClearTimerRef.current)
+                  }
+                  uploadClearTimerRef.current = window.setTimeout(() => {
+                    uploadClearTimerRef.current = null
+                    if (!disposed) {
+                      setActiveTransfer((cur) => (cur?.direction === 'upload' ? null : cur))
+                    }
+                  }, 450)
+                },
+                onError: (msg, isLockExpired) => {
+                  if (disposed) return
+                  setActiveTransfer(null)
+                  pushToast(isLockExpired ? t.rdpClipLockExpired : msg, 'error')
+                }
               })
-              ui.enableFileTransfer(provider as unknown as FileTransferProvider)
+              ui.enableFileTransfer(provider)
               ftProvider = provider
               fileTransferRef.current = provider
-
-              provider.on('files-available', (files: FileInfo[]) => {
-                if (disposed) return
-                const downloadable: RemoteFileItem[] = []
-                files.forEach((info, index) => {
-                  if (!info.isDirectory) {
-                    downloadable.push({ info, index })
-                  }
-                })
-                setRemoteFiles(downloadable)
-                if (downloadable.length > 0) {
-                  setFileDrawerOpen(true)
-                }
-              })
-
-              provider.on('download-progress', (p: TransferProgress) => {
-                if (disposed) return
-                setActiveTransfer({
-                  direction: 'download',
-                  fileName: p.fileName,
-                  percentage: Math.round(p.percentage),
-                  bytesTransferred: p.bytesTransferred,
-                  totalBytes: p.totalBytes
-                })
-              })
-
-              provider.on('upload-progress', (p: TransferProgress) => {
-                if (disposed) return
-                setActiveTransfer({
-                  direction: 'upload',
-                  fileName: p.fileName,
-                  percentage: Math.round(p.percentage),
-                  bytesTransferred: p.bytesTransferred,
-                  totalBytes: p.totalBytes
-                })
-              })
-
-              provider.on('upload-complete', (file: File) => {
-                if (disposed) return
-                setActiveTransfer(null)
-                pushToast(`${t.rdpUploadCompleteToast}: ${file.name}`)
-              })
-
-              provider.on('format-list-response', (accepted: boolean) => {
-                if (disposed) return
-                const pendingMode = pendingUploadPasteRef.current
-                pendingUploadPasteRef.current = 'none'
-                if (pendingMode === 'none') return
-                if (accepted) {
-                  setHasStagedUpload(true)
-                  if (pendingMode === 'drop') {
-                    // 拖拽落点在远程画布上时自动尝试粘贴，并提示用户也可手动 Ctrl+V
-                    window.setTimeout(() => {
-                      if (!disposed && connectedRef.current) {
-                        focusRemoteCanvas()
-                        uiRef.current?.ctrlV()
-                      }
-                    }, 80)
-                  }
-                  pushToast(t.rdpUploadReadyToast)
-                }
-              })
-
-              provider.on('error', (ftErr) => {
-                if (disposed) return
-                setActiveTransfer(null)
-                pushToast(
-                  ftErr.fileName ? `${ftErr.fileName}: ${ftErr.message}` : ftErr.message,
-                  'error'
-                )
-              })
 
               const savedCreds = await window.havenApi.rdpGetCredentials(session.sessionId)
               if (disposed) return
@@ -837,6 +915,14 @@ export const RdpCanvasView: React.FC<{
     return () => {
       disposed = true
       connectedRef.current = false
+      if (readyBannerTimerRef.current !== null) {
+        window.clearTimeout(readyBannerTimerRef.current)
+        readyBannerTimerRef.current = null
+      }
+      if (uploadClearTimerRef.current !== null) {
+        window.clearTimeout(uploadClearTimerRef.current)
+        uploadClearTimerRef.current = null
+      }
       if (ftProvider) {
         try {
           ftProvider.dispose()
@@ -891,18 +977,17 @@ export const RdpCanvasView: React.FC<{
     const provider = fileTransferRef.current
     if (!provider || !connectedRef.current) return
     try {
-      const files = await provider.showFilePicker({ multiple: true })
-      if (!files || files.length === 0) return
-      pendingUploadPasteRef.current = 'picker'
-      const handle = provider.uploadFiles(files)
-      setFileDrawerOpen(true)
-      void handle.completion.catch((err) => {
-        pushToast(err instanceof Error ? err.message : String(err), 'error')
-      })
+      const staged = await window.havenApi.rdpClipPickUploadFiles()
+      if (!staged || staged.files.length === 0) return
+      const ok = provider.announceLocalBatch(staged.batchId, staged.files)
+      if (ok) {
+        setHasStagedUpload(true)
+        pushToast(t.rdpUploadReadyToast)
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), 'error')
     }
-  }, [pushToast])
+  }, [pushToast, t.rdpUploadReadyToast])
 
   const handleViewportDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     if (!connectedRef.current || !fileTransferRef.current) return
@@ -915,7 +1000,7 @@ export const RdpCanvasView: React.FC<{
   const handleViewportDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     if (!connectedRef.current || !fileTransferRef.current) return
     if (!e.dataTransfer?.types?.includes('Files')) return
-    fileTransferRef.current.handleDragOver(e.nativeEvent)
+    e.preventDefault()
   }, [])
 
   const handleViewportDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
@@ -935,33 +1020,48 @@ export const RdpCanvasView: React.FC<{
       if (!e.dataTransfer?.types?.includes('Files')) return
       e.preventDefault()
       try {
-        const dropped = await provider.handleDrop(e.nativeEvent)
-        if (!dropped || dropped.length === 0) return
-        pendingUploadPasteRef.current = 'drop'
-        const handle = provider.uploadFiles(dropped)
-        void handle.completion.catch((err) => {
-          pushToast(err instanceof Error ? err.message : String(err), 'error')
-        })
+        const localPaths: string[] = []
+        for (const f of Array.from(e.dataTransfer.files || [])) {
+          const p = window.havenApi.getPathForFile(f)
+          if (p) localPaths.push(p)
+        }
+        if (localPaths.length === 0) return
+        const staged = await window.havenApi.rdpClipStageLocalPaths(localPaths)
+        if (staged.files.length === 0) return
+        const ok = provider.announceLocalBatch(staged.batchId, staged.files)
+        if (ok) {
+          setHasStagedUpload(true)
+          // 拖拽落点在远程画布上时自动触发粘贴
+          window.setTimeout(() => {
+            if (connectedRef.current) {
+              focusRemoteCanvas()
+              uiRef.current?.ctrlV()
+            }
+          }, 150)
+          pushToast(t.rdpUploadReadyToast)
+        }
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), 'error')
       }
     },
-    [pushToast]
+    [focusRemoteCanvas, pushToast, t.rdpUploadReadyToast]
   )
+
+  const handleSyncRemoteToClipboard = useCallback(async () => {
+    const provider = fileTransferRef.current
+    if (!provider || !connectedRef.current) return
+    setClipBanner(null)
+    await provider.syncRemoteFilesToLocalClipboard(session.sessionId)
+  }, [session.sessionId])
 
   const handleDownloadSingle = useCallback(
     async (item: RemoteFileItem, promptDialogSave: boolean) => {
       const provider = fileTransferRef.current
       if (!provider || !connectedRef.current) return
       try {
-        const { completion } = provider.downloadFile(item.info, item.index)
-        const blob = await completion
-        const buf = new Uint8Array(await blob.arrayBuffer())
-        const res = await window.havenApi.rdpSaveDownloadedFile({
-          fileName: item.info.name,
-          relativePath: promptDialogSave ? undefined : item.info.path,
-          data: buf,
-          promptDialog: promptDialogSave
+        const res = await provider.saveRemoteFileToDisk(session.sessionId, item.index, {
+          promptDialog: promptDialogSave,
+          preserveRelPath: !promptDialogSave
         })
         setActiveTransfer(null)
         if (res.saved && res.filePath) {
@@ -970,10 +1070,11 @@ export const RdpCanvasView: React.FC<{
         }
       } catch (err) {
         setActiveTransfer(null)
-        pushToast(err instanceof Error ? err.message : String(err), 'error')
+        const msg = err instanceof Error ? err.message : String(err)
+        pushToast(msg === 'CLIPBOARD_LOCK_EXPIRED' ? t.rdpClipLockExpired : msg, 'error')
       }
     },
-    [pushToast, t.downloadFile]
+    [pushToast, session.sessionId, t.downloadFile, t.rdpClipLockExpired]
   )
 
   const handleDownloadAll = useCallback(async () => {
@@ -985,14 +1086,9 @@ export const RdpCanvasView: React.FC<{
       let savedCount = 0
       let lastPath: string | null = null
       for (const item of remoteFiles) {
-        const { completion } = provider.downloadFile(item.info, item.index)
-        const blob = await completion
-        const buf = new Uint8Array(await blob.arrayBuffer())
-        const res = await window.havenApi.rdpSaveDownloadedFile({
-          fileName: item.info.name,
-          relativePath: item.info.path,
-          data: buf,
-          targetDir
+        const res = await provider.saveRemoteFileToDisk(session.sessionId, item.index, {
+          targetDir,
+          preserveRelPath: true
         })
         if (res.saved && res.filePath) {
           savedCount++
@@ -1006,9 +1102,10 @@ export const RdpCanvasView: React.FC<{
       }
     } catch (err) {
       setActiveTransfer(null)
-      pushToast(err instanceof Error ? err.message : String(err), 'error')
+      const msg = err instanceof Error ? err.message : String(err)
+      pushToast(msg === 'CLIPBOARD_LOCK_EXPIRED' ? t.rdpClipLockExpired : msg, 'error')
     }
-  }, [pushToast, remoteFiles, t.rdpDownloadAll])
+  }, [pushToast, remoteFiles, session.sessionId, t.rdpClipLockExpired, t.rdpDownloadAll])
 
   const handleOpenExternalMstsc = useCallback(async () => {
     try {
@@ -1243,6 +1340,136 @@ export const RdpCanvasView: React.FC<{
           </div>
         )}
 
+        {/* 右下角非打扰式轻量剪贴板文件同步胶囊（抽屉未展开时展示） */}
+        {!fileDrawerOpen && connState === 'connected' && (activeTransfer || clipBanner) && (
+          <div
+            style={{
+              position: 'absolute',
+              right: 12,
+              bottom: 12,
+              maxWidth: 380,
+              background: 'var(--surface)',
+              border: '1px solid var(--outline)',
+              borderRadius: 10,
+              boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+              padding: '8px 12px',
+              zIndex: 24,
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6
+            }}
+          >
+            {activeTransfer ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: 250,
+                      fontWeight: 500
+                    }}
+                    title={activeTransfer.fileName}
+                  >
+                    {activeTransfer.direction === 'upload' ? '↑ ' : '↓ '}
+                    {activeTransfer.direction === 'upload'
+                      ? t.rdpClipSyncingLocal
+                      : t.rdpClipSyncingRemote}
+                    : {activeTransfer.fileName}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <span className="mono">{activeTransfer.percentage}%</span>
+                    {activeTransfer.direction === 'download' && (
+                      <button
+                        className="btn btn-ghost btn-icon"
+                        style={{ padding: 2 }}
+                        onClick={() => {
+                          fileTransferRef.current?.cancelActiveRemoteSync()
+                          setActiveTransfer(null)
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div
+                  style={{
+                    height: 4,
+                    borderRadius: 2,
+                    background: 'var(--outline-subtle)',
+                    overflow: 'hidden'
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.max(0, activeTransfer.percentage))}%`,
+                      height: '100%',
+                      background: 'var(--primary)',
+                      transition: 'width 120ms ease'
+                    }}
+                  />
+                </div>
+              </>
+            ) : clipBanner?.kind === 'ready' ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <CheckCircle2 size={15} style={{ color: 'var(--success, #22c55e)', flexShrink: 0 }} />
+                <span>
+                  {t.rdpClipReadyToPaste} ({clipBanner.count})
+                </span>
+                <button
+                  className="btn btn-ghost btn-icon"
+                  style={{ padding: 2, marginLeft: 'auto' }}
+                  onClick={() => setClipBanner(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            ) : clipBanner?.kind === 'large-offer' ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600 }}>
+                      {t.rdpClipLargeFilesPrompt} ({clipBanner.offer.fileCount})
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {formatByteSize(clipBanner.offer.totalBytes)}
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-ghost btn-icon"
+                    style={{ padding: 2 }}
+                    onClick={() => setClipBanner(null)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleSyncRemoteToClipboard()}
+                  >
+                    <Clipboard size={12} />
+                    {t.rdpClipSyncToLocal}
+                  </button>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setClipBanner(null)
+                      setFileDrawerOpen(true)
+                    }}
+                  >
+                    <Download size={12} />
+                    {t.rdpSaveAs}
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        )}
+
         {/* 底部紧凑文件传输抽屉 */}
         {fileDrawerOpen && connState === 'connected' && (
           <div
@@ -1367,16 +1594,28 @@ export const RdpCanvasView: React.FC<{
                     <span>
                       {t.rdpRemoteFilesAvailable} ({remoteFiles.length})
                     </span>
-                    {remoteFiles.length > 1 && (
-                      <button
-                        className="btn btn-tonal btn-sm"
-                        style={{ padding: '2px 8px', fontSize: 11.5 }}
-                        onClick={() => void handleDownloadAll()}
-                      >
-                        <Download size={12} />
-                        {t.rdpDownloadAll}
-                      </button>
-                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      {nativeClipSupportedRef.current && (
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: '2px 8px', fontSize: 11.5 }}
+                          onClick={() => void handleSyncRemoteToClipboard()}
+                        >
+                          <Clipboard size={11} />
+                          {t.rdpClipSyncToLocal}
+                        </button>
+                      )}
+                      {remoteFiles.length > 1 && (
+                        <button
+                          className="btn btn-tonal btn-sm"
+                          style={{ padding: '2px 8px', fontSize: 11.5 }}
+                          onClick={() => void handleDownloadAll()}
+                        >
+                          <Download size={12} />
+                          {t.rdpDownloadAll}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {remoteFiles.map((item) => (
                     <div

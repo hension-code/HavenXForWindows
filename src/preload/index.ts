@@ -10,7 +10,9 @@ import type {
   PasswordPrompt,
   PortForwardRule,
   PreviewOpenPayload,
+  RdpClipboardFileDescriptor,
   RdpCredentialsPayload,
+  RdpLocalClipboardFilesSnapshot,
   RdpSessionInfo,
   SftpEntry,
   SnippetRecord,
@@ -122,6 +124,47 @@ export interface HavenApi {
   rdpList: () => Promise<RdpSessionInfo[]>
   rdpSetKeyboardGrab: (enable: boolean) => Promise<boolean>
   rdpIsKeyboardGrabSupported: () => Promise<boolean>
+  rdpClipIsSupported: () => Promise<boolean>
+  rdpClipSetMonitoring: (sessionId: string, active: boolean) => Promise<void>
+  rdpClipGetLocalSnapshot: () => Promise<RdpLocalClipboardFilesSnapshot>
+  rdpClipStageLocalPaths: (
+    paths: string[]
+  ) => Promise<{ batchId: string; files: RdpClipboardFileDescriptor[] }>
+  rdpClipPickUploadFiles: () => Promise<{ batchId: string; files: RdpClipboardFileDescriptor[] } | null>
+  rdpClipReadChunk: (
+    batchId: string,
+    fileIndex: number,
+    position: number,
+    length: number
+  ) => Promise<Uint8Array>
+  rdpClipBeginRemoteStage: (
+    sessionId: string,
+    files: RdpClipboardFileDescriptor[]
+  ) => Promise<{ batchId: string; batchDir: string }>
+  rdpClipWriteRemoteChunk: (
+    batchId: string,
+    fileIndex: number,
+    offset: number,
+    chunk: Uint8Array
+  ) => Promise<void>
+  rdpClipFinishRemoteFile: (
+    batchId: string,
+    fileIndex: number,
+    lastModified?: number
+  ) => Promise<string | null>
+  rdpClipCommitRemoteStage: (
+    batchId: string
+  ) => Promise<{ ok: boolean; paths: string[]; seq: number }>
+  rdpClipAbortRemoteStage: (batchId: string) => Promise<void>
+  rdpClipSaveStagedFile: (payload: {
+    batchId: string
+    fileIndex: number
+    fileName: string
+    targetDir?: string
+    promptDialog?: boolean
+    preserveRelPath?: boolean
+  }) => Promise<{ saved: boolean; filePath?: string }>
+  onRdpLocalClipboardFiles: (cb: (snapshot: RdpLocalClipboardFilesSnapshot) => void) => () => void
   rdpPickSaveDir: () => Promise<string | null>
   rdpSaveDownloadedFile: (payload: {
     fileName: string
@@ -270,6 +313,25 @@ const api: HavenApi = {
   rdpList: () => ipcRenderer.invoke('rdp:list'),
   rdpSetKeyboardGrab: (enable) => ipcRenderer.invoke('rdp:set-keyboard-grab', enable),
   rdpIsKeyboardGrabSupported: () => ipcRenderer.invoke('rdp:keyboard-grab-supported'),
+  rdpClipIsSupported: () => ipcRenderer.invoke('rdp:clip-supported'),
+  rdpClipSetMonitoring: (sessionId, active) =>
+    ipcRenderer.invoke('rdp:clip-set-monitoring', sessionId, active),
+  rdpClipGetLocalSnapshot: () => ipcRenderer.invoke('rdp:clip-get-local-snapshot'),
+  rdpClipStageLocalPaths: (paths) => ipcRenderer.invoke('rdp:clip-stage-local-paths', paths),
+  rdpClipPickUploadFiles: () => ipcRenderer.invoke('rdp:clip-pick-upload-files'),
+  rdpClipReadChunk: (batchId, fileIndex, position, length) =>
+    ipcRenderer.invoke('rdp:clip-read-chunk', batchId, fileIndex, position, length),
+  rdpClipBeginRemoteStage: (sessionId, files) =>
+    ipcRenderer.invoke('rdp:clip-begin-remote-stage', sessionId, files),
+  rdpClipWriteRemoteChunk: (batchId, fileIndex, offset, chunk) =>
+    ipcRenderer.invoke('rdp:clip-write-remote-chunk', batchId, fileIndex, offset, chunk),
+  rdpClipFinishRemoteFile: (batchId, fileIndex, lastModified) =>
+    ipcRenderer.invoke('rdp:clip-finish-remote-file', batchId, fileIndex, lastModified),
+  rdpClipCommitRemoteStage: (batchId) =>
+    ipcRenderer.invoke('rdp:clip-commit-remote-stage', batchId),
+  rdpClipAbortRemoteStage: (batchId) => ipcRenderer.invoke('rdp:clip-abort-remote-stage', batchId),
+  rdpClipSaveStagedFile: (payload) => ipcRenderer.invoke('rdp:clip-save-staged-file', payload),
+  onRdpLocalClipboardFiles: (cb) => subscribe('rdp:local-clipboard-files', cb),
   rdpPickSaveDir: () => ipcRenderer.invoke('rdp:pick-save-dir'),
   rdpSaveDownloadedFile: (payload) => ipcRenderer.invoke('rdp:save-downloaded-file', payload),
   onRdpState: (cb) => subscribe('rdp:state', cb),

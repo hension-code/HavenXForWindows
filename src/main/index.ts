@@ -9,7 +9,7 @@ import {
   shell,
   Tray
 } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { basename, extname, join, posix as posixPath, resolve as resolvePath } from 'path'
 import { getTranslations } from '@shared/i18n'
@@ -18,9 +18,11 @@ import type {
   ConnectionProfile,
   PortForwardRule,
   PreviewOpenPayload,
+  RdpClipboardFileDescriptor,
   SnippetRecord
 } from '@shared/types'
 import { RdpKeyboardHookManager } from './desktop/keyboardHook'
+import { RdpClipboardBridge } from './desktop/rdpClipboardBridge'
 import { RdpLauncherManager } from './desktop/rdpLauncher'
 import { VncBridgeManager } from './desktop/vncBridge'
 import { discoverLanHosts } from './network/discovery'
@@ -51,6 +53,7 @@ let mediaServer: LocalMediaPreviewServer
 let vncManager: VncBridgeManager
 let rdpManager: RdpLauncherManager
 let rdpKeyboardHook: RdpKeyboardHookManager
+let rdpClipboardBridge: RdpClipboardBridge
 
 function sanitizeSafeSegment(seg: string): string {
   return seg.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+$/, '_')
@@ -261,7 +264,9 @@ function createWindow(): void {
 
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      rdpKeyboardHook?.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
+      const hwndBuf = mainWindow.getNativeWindowHandle()
+      rdpKeyboardHook?.setTargetWindowHandle(hwndBuf)
+      rdpClipboardBridge?.setOwnerWindowHandle(hwndBuf)
     }
     mainWindow?.show()
   })
@@ -270,7 +275,10 @@ function createWindow(): void {
   mainWindow.on('unmaximize', () => sendToRenderer('window:maximized-changed', false))
   mainWindow.on('focus', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      rdpKeyboardHook?.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
+      const hwndBuf = mainWindow.getNativeWindowHandle()
+      rdpKeyboardHook?.setTargetWindowHandle(hwndBuf)
+      rdpClipboardBridge?.setOwnerWindowHandle(hwndBuf)
+      rdpClipboardBridge?.pollClipboardNow(false)
       mainWindow.webContents.focus()
     }
   })
@@ -679,6 +687,90 @@ function registerIpcHandlers(): void {
     return rdpKeyboardHook.setGrabEnabled(Boolean(enable))
   })
   ipcMain.handle('rdp:keyboard-grab-supported', () => rdpKeyboardHook.isSupported())
+  ipcMain.handle('rdp:clip-supported', () => rdpClipboardBridge.isNativeSupported())
+  ipcMain.handle('rdp:clip-set-monitoring', (_e, sessionId: string, active: boolean) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      rdpClipboardBridge.setOwnerWindowHandle(mainWindow.getNativeWindowHandle())
+    }
+    rdpClipboardBridge.setSessionMonitoring(sessionId, Boolean(active))
+  })
+  ipcMain.handle('rdp:clip-get-local-snapshot', () => rdpClipboardBridge.getLocalClipboardSnapshot())
+  ipcMain.handle('rdp:clip-stage-local-paths', (_e, paths: string[]) =>
+    rdpClipboardBridge.stageLocalPaths(Array.isArray(paths) ? paths : [])
+  )
+  ipcMain.handle('rdp:clip-pick-upload-files', async () => {
+    if (!mainWindow) return null
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Files to Transfer',
+      properties: ['openFile', 'multiSelections']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return rdpClipboardBridge.stageLocalPaths(res.filePaths)
+  })
+  ipcMain.handle(
+    'rdp:clip-read-chunk',
+    (_e, batchId: string, fileIndex: number, position: number, length: number) =>
+      rdpClipboardBridge.readStagedFileChunk(batchId, fileIndex, position, length)
+  )
+  ipcMain.handle(
+    'rdp:clip-begin-remote-stage',
+    (_e, sessionId: string, files: RdpClipboardFileDescriptor[]) =>
+      rdpClipboardBridge.beginRemoteStageBatch(sessionId, files)
+  )
+  ipcMain.handle(
+    'rdp:clip-write-remote-chunk',
+    (_e, batchId: string, fileIndex: number, offset: number, chunk: Uint8Array) =>
+      rdpClipboardBridge.writeRemoteStageChunk(batchId, fileIndex, offset, chunk)
+  )
+  ipcMain.handle(
+    'rdp:clip-finish-remote-file',
+    (_e, batchId: string, fileIndex: number, lastModified?: number) =>
+      rdpClipboardBridge.finishRemoteStageFile(batchId, fileIndex, lastModified)
+  )
+  ipcMain.handle('rdp:clip-commit-remote-stage', (_e, batchId: string) =>
+    rdpClipboardBridge.commitRemoteStageToClipboard(batchId)
+  )
+  ipcMain.handle('rdp:clip-abort-remote-stage', (_e, batchId: string) =>
+    rdpClipboardBridge.abortRemoteStageBatch(batchId)
+  )
+  ipcMain.handle(
+    'rdp:clip-save-staged-file',
+    async (
+      _e,
+      payload: {
+        batchId: string
+        fileIndex: number
+        fileName: string
+        targetDir?: string
+        promptDialog?: boolean
+        preserveRelPath?: boolean
+      }
+    ) => {
+      const stagedPath = rdpClipboardBridge.getStagedRemoteFilePath(payload.batchId, payload.fileIndex)
+      if (!stagedPath) {
+        return { saved: false }
+      }
+      if (payload.promptDialog && mainWindow) {
+        const safeFileName = sanitizeSafeSegment(basename(payload.fileName) || 'download.bin')
+        const res = await dialog.showSaveDialog(mainWindow, {
+          title: 'Save Remote File',
+          defaultPath: join(app.getPath('downloads'), safeFileName)
+        })
+        if (res.canceled || !res.filePath) {
+          return { saved: false }
+        }
+        copyFileSync(stagedPath, res.filePath)
+        return { saved: true, filePath: res.filePath }
+      }
+      const destDir = payload.targetDir || app.getPath('downloads')
+      return rdpClipboardBridge.copyStagedRemoteFile(
+        payload.batchId,
+        payload.fileIndex,
+        destDir,
+        payload.preserveRelPath !== false
+      )
+    }
+  )
   ipcMain.handle('rdp:pick-save-dir', async () => {
     if (!mainWindow) return null
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -813,6 +905,7 @@ function wireDomainEvents(): void {
   rdpManager.on('rdp-state', (info) => sendToRenderer('rdp:state', info))
   rdpManager.on('store-updated', () => sendToRenderer('store:updated', store.getSnapshot()))
   rdpManager.on('rdp-closed', (payload) => {
+    rdpClipboardBridge?.setSessionMonitoring(payload.sessionId, false)
     sendToRenderer('rdp:closed', payload)
   })
   rdpManager.on('rdp-external-exit', (payload) => {
@@ -822,6 +915,9 @@ function wireDomainEvents(): void {
   rdpKeyboardHook.on('key', (ev) => sendToRenderer('rdp:captured-key', ev))
   rdpKeyboardHook.on('escape', () => sendToRenderer('rdp:keyboard-grab-escaped', undefined))
   rdpKeyboardHook.on('release', () => sendToRenderer('rdp:keyboard-grab-release', undefined))
+  rdpClipboardBridge.on('local-clipboard-change', (snapshot) =>
+    sendToRenderer('rdp:local-clipboard-files', snapshot)
+  )
 }
 
 app.setAppUserModelId('com.hension.havenx.windows')
@@ -848,6 +944,7 @@ if (!gotSingleInstanceLock) {
     vncManager = new VncBridgeManager(store, sshManager)
     rdpManager = new RdpLauncherManager(store, sshManager)
     rdpKeyboardHook = new RdpKeyboardHookManager()
+    rdpClipboardBridge = new RdpClipboardBridge()
 
     registerIpcHandlers()
     wireDomainEvents()
@@ -869,6 +966,7 @@ app.on('before-quit', () => {
   tray?.destroy()
   tray = null
   rdpKeyboardHook?.dispose()
+  rdpClipboardBridge?.dispose()
   rdpManager?.disposeAll()
   vncManager?.disposeAll()
   mediaServer?.dispose()

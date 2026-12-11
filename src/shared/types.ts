@@ -118,6 +118,8 @@ export interface AppSettings {
   sftpShowHidden: boolean
   sftpFavoriteDirs: Record<string, string[]>
   sftpLastPaths: Record<string, string>
+  /** RDP 远程复制文件自动同步到本机剪贴板的大小阈值（MB），0 表示始终手动确认 */
+  rdpAutoSyncMaxMB: number
   appLockEnabled: boolean
   appLockTimeout: LockTimeout
   appLockHash?: string | null
@@ -138,6 +140,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sftpShowHidden: false,
   sftpFavoriteDirs: {},
   sftpLastPaths: {},
+  rdpAutoSyncMaxMB: 100,
   appLockEnabled: false,
   appLockTimeout: 'FIVE_MINUTES',
   appLockHash: null,
@@ -255,6 +258,22 @@ export interface RdpCredentialsPayload {
   username: string
   password: string
   domain?: string
+}
+
+export interface RdpClipboardFileDescriptor {
+  name: string
+  path?: string
+  size: number
+  lastModified: number
+  isDirectory?: boolean
+}
+
+export interface RdpLocalClipboardFilesSnapshot {
+  seq: number
+  hasFiles: boolean
+  batchId?: string
+  files?: RdpClipboardFileDescriptor[]
+  sourceSessionId?: string
 }
 
 export interface DiscoveredHost {

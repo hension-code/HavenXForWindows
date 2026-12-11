@@ -163,6 +163,57 @@ export const SettingsPage: React.FC = () => {
                   />
                   <span>{t.minimizeToTray}</span>
                 </label>
+
+                <div
+                  style={{
+                    borderTop: '1px solid var(--outline-subtle)',
+                    paddingTop: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <label className="form-label" style={{ margin: 0 }}>
+                      {t.rdpAutoSyncMaxLabel}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {[0, 50, 100, 256, 512, 1024].map((preset) => {
+                        const active = (s.rdpAutoSyncMaxMB ?? 100) === preset
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            className={`chip ${active ? 'active' : ''}`}
+                            style={{ padding: '2px 8px', fontSize: 11.5 }}
+                            onClick={() => void updateSettings({ rdpAutoSyncMaxMB: preset })}
+                          >
+                            {preset === 0 ? t.rdpAutoSyncOff : `${preset} MB`}
+                          </button>
+                        )
+                      })}
+                      <input
+                        type="number"
+                        className="input mono"
+                        min={0}
+                        max={2048}
+                        step={10}
+                        style={{ width: 84, padding: '4px 8px', fontSize: 12.5 }}
+                        value={s.rdpAutoSyncMaxMB ?? 100}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value)
+                          const clamped = Number.isFinite(raw)
+                            ? Math.max(0, Math.min(2048, Math.round(raw)))
+                            : 0
+                          void updateSettings({ rdpAutoSyncMaxMB: clamped })
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                    {t.rdpAutoSyncMaxHint}
+                  </div>
+                </div>
               </div>
 
               {/* Software Updates Card */}
