@@ -84,12 +84,16 @@ type ClipBannerState =
 
 const SCREEN_SCALE_FIT = 1
 const SCREEN_SCALE_REAL = 3
+const RESIZE_TOLERANCE_PX = 4
+const RESIZE_DEBOUNCE_MS = 280
+const RESIZE_VERIFY_MS = 950
+const RESIZE_MAX_RETRIES = 2
 
 function clampDesktopDimension(value: number, fallback: number): number {
   const n = Math.round(value)
   if (!Number.isFinite(n) || n < 320) return fallback
-  // RDP 宽度建议为偶数以兼容多数服务端与 H.264 编码器
-  return Math.min(7680, n - (n % 2))
+  // RDP 动态分辨率要求宽度为偶数，4 像素对齐同时更好兼容 H.264/AVC420 编码与部分虚拟显卡驱动
+  return Math.min(7680, n - (n % 4))
 }
 
 function formatByteSize(bytes: number): string {
@@ -549,44 +553,120 @@ export const RdpCanvasView: React.FC<{
     }
   }, [visible])
 
-  // 容器尺寸变化时防抖通知远端动态调整分辨率（MS-RDPEDISP）
+  // 容器尺寸变化时防抖通知远端动态调整分辨率（MS-RDPEDISP），并以真实 canvas 尺寸校验重试
   useEffect(() => {
     const viewport = viewportRef.current
     if (!viewport) return
 
-    const scheduleResize = (): void => {
-      if (!visible || !connectedRef.current || !uiRef.current) return
+    let retryTimer: number | null = null
+    let cancelled = false
+
+    const clearPendingTimers = (): void => {
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current)
+        resizeTimerRef.current = null
+      }
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+    }
+
+    const applyScale = (): void => {
+      if (!uiRef.current) return
+      try {
+        uiRef.current.setScale(
+          (fitWindowRef.current ? SCREEN_SCALE_FIT : SCREEN_SCALE_REAL) as never
+        )
+      } catch {
+        // ignore
+      }
+    }
+
+    const readTargetSize = (): { width: number; height: number } | null => {
       const rect = viewport.getBoundingClientRect()
-      if (rect.width < 320 || rect.height < 240) return
-      const width = clampDesktopDimension(rect.width, 1280)
-      const height = clampDesktopDimension(rect.height, 720)
-      if (width === lastSizeRef.current.width && height === lastSizeRef.current.height) {
-        uiRef.current.setScale(fitWindowRef.current ? (SCREEN_SCALE_FIT as never) : (SCREEN_SCALE_REAL as never))
+      if (rect.width < 320 || rect.height < 240) return null
+      return {
+        width: clampDesktopDimension(rect.width, 1280),
+        height: clampDesktopDimension(rect.height, 720)
+      }
+    }
+
+    const isCanvasSynced = (target: { width: number; height: number }): boolean => {
+      const canvas = mountedElRef.current?.shadowRoot?.querySelector(
+        'canvas'
+      ) as HTMLCanvasElement | null
+      if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+        return (
+          Math.abs(lastSizeRef.current.width - target.width) <= RESIZE_TOLERANCE_PX &&
+          Math.abs(lastSizeRef.current.height - target.height) <= RESIZE_TOLERANCE_PX
+        )
+      }
+      return (
+        Math.abs(canvas.width - target.width) <= RESIZE_TOLERANCE_PX &&
+        Math.abs(canvas.height - target.height) <= RESIZE_TOLERANCE_PX
+      )
+    }
+
+    const sendAndVerifyResize = (attempt: number): void => {
+      if (cancelled || !visible || !connectedRef.current || !uiRef.current) return
+      const target = readTargetSize()
+      if (!target) return
+
+      if (isCanvasSynced(target)) {
+        lastSizeRef.current = target
+        applyScale()
         return
       }
 
-      if (resizeTimerRef.current !== null) {
-        window.clearTimeout(resizeTimerRef.current)
+      lastSizeRef.current = target
+      try {
+        uiRef.current.resize(target.width, target.height)
+      } catch {
+        return
       }
+
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null
+        if (cancelled || !visible || !connectedRef.current || !uiRef.current) return
+        const latest = readTargetSize()
+        if (!latest) return
+        if (isCanvasSynced(latest)) {
+          lastSizeRef.current = latest
+          applyScale()
+          return
+        }
+        if (attempt < RESIZE_MAX_RETRIES) {
+          sendAndVerifyResize(attempt + 1)
+        } else {
+          // 远端不支持动态改分辨率或持续拒绝时，恢复等比适配避免画面拉伸变形
+          applyScale()
+        }
+      }, RESIZE_VERIFY_MS)
+    }
+
+    const scheduleResize = (): void => {
+      if (!visible || connState !== 'connected' || !connectedRef.current || !uiRef.current) return
+      const target = readTargetSize()
+      if (!target) {
+        clearPendingTimers()
+        return
+      }
+
+      // 尺寸变化瞬间先平滑更新缩放，再防抖请求远端重建分辨率
+      applyScale()
+
+      if (isCanvasSynced(target)) {
+        clearPendingTimers()
+        lastSizeRef.current = target
+        return
+      }
+
+      clearPendingTimers()
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null
-        if (!connectedRef.current || !uiRef.current) return
-        lastSizeRef.current = { width, height }
-        try {
-          uiRef.current.resize(width, height)
-          const targetScale = fitWindowRef.current ? SCREEN_SCALE_FIT : SCREEN_SCALE_REAL
-          uiRef.current.setScale(targetScale as never)
-          window.setTimeout(() => {
-            if (connectedRef.current && uiRef.current) {
-              uiRef.current.setScale(
-                (fitWindowRef.current ? SCREEN_SCALE_FIT : SCREEN_SCALE_REAL) as never
-              )
-            }
-          }, 180)
-        } catch {
-          // ignore
-        }
-      }, 280)
+        sendAndVerifyResize(0)
+      }, RESIZE_DEBOUNCE_MS)
     }
 
     const observer = new ResizeObserver(scheduleResize)
@@ -594,13 +674,11 @@ export const RdpCanvasView: React.FC<{
     scheduleResize()
 
     return () => {
+      cancelled = true
       observer.disconnect()
-      if (resizeTimerRef.current !== null) {
-        window.clearTimeout(resizeTimerRef.current)
-        resizeTimerRef.current = null
-      }
+      clearPendingTimers()
     }
-  }, [visible, fullscreen])
+  }, [visible, fullscreen, connState])
 
   // 主生命周期：初始化 WASM、挂载 <iron-remote-desktop>、注册文件传输并发起 RDP 会话
   useEffect(() => {
@@ -639,7 +717,8 @@ export const RdpCanvasView: React.FC<{
         el.verbose = 'false'
         el.style.width = '100%'
         el.style.height = '100%'
-        el.style.display = 'block'
+        el.style.display = 'flex'
+        el.style.flexDirection = 'column'
 
         const onReady = (ev: Event): void => {
           const detail = (ev as CustomEvent<{ irgUserInteraction?: UserInteraction }>).detail
@@ -859,18 +938,7 @@ export const RdpCanvasView: React.FC<{
                 void window.havenApi.rdpSaveCredentials(session.sessionId, promptedCreds)
               }
               window.setTimeout(() => {
-                if (disposed || !connectedRef.current || !uiRef.current || !viewportRef.current) return
-                const curRect = viewportRef.current.getBoundingClientRect()
-                const curW = clampDesktopDimension(curRect.width, initWidth)
-                const curH = clampDesktopDimension(curRect.height, initHeight)
-                if (curW !== lastSizeRef.current.width || curH !== lastSizeRef.current.height) {
-                  lastSizeRef.current = { width: curW, height: curH }
-                  try {
-                    uiRef.current.resize(curW, curH)
-                  } catch {
-                    // ignore
-                  }
-                }
+                if (disposed || !connectedRef.current || !uiRef.current) return
                 uiRef.current.setScale(
                   (fitWindowRef.current ? SCREEN_SCALE_FIT : SCREEN_SCALE_REAL) as never
                 )
