@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import RFB from '@novnc/novnc'
 import {
+  ChevronDown,
   Clipboard,
   Keyboard,
   Maximize2,
@@ -231,6 +232,32 @@ export const DesktopPage: React.FC = () => {
   }, [activeDesktopKey, tabs])
 
   const isDesktopScreenVisible = activeScreen === 'desktop'
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false)
+  const quickMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!quickMenuOpen) return
+    const onMouseDown = (e: MouseEvent): void => {
+      if (quickMenuRef.current && !quickMenuRef.current.contains(e.target as Node)) {
+        setQuickMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setQuickMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [quickMenuOpen])
+
+  useEffect(() => {
+    if (!isDesktopScreenVisible) {
+      setQuickMenuOpen(false)
+    }
+  }, [isDesktopScreenVisible])
 
   return (
     <div className="page-container">
@@ -273,7 +300,16 @@ export const DesktopPage: React.FC = () => {
                 >
                   {tab.protocol}
                 </span>
-                <span>{tab.label}</span>
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={tab.label}
+                >
+                  {tab.label}
+                </span>
                 <button
                   className="btn btn-ghost btn-icon"
                   style={{ padding: 2 }}
@@ -297,34 +333,101 @@ export const DesktopPage: React.FC = () => {
 
         {desktopProfiles.length > 0 && (
           <div
+            ref={quickMenuRef}
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
+              position: 'relative',
               flexShrink: 0,
               paddingBottom: tabs.length > 0 ? 4 : 0
             }}
           >
-            {desktopProfiles.slice(0, 5).map((p) => {
-              const isOpen =
-                p.connectionType === 'RDP'
-                  ? rdpSessions.some((s) => s.profileId === p.id)
-                  : vncSessions.some((s) => s.profileId === p.id)
-              return (
-                <button
-                  key={p.id}
-                  className={`btn btn-sm ${isOpen ? 'btn-tonal' : 'btn-secondary'}`}
-                  onClick={() =>
-                    p.connectionType === 'VNC'
-                      ? void openVncForProfile(p.id)
-                      : void launchRdpForProfile(p.id)
-                  }
-                >
-                  <Monitor size={13} />
-                  {p.label} ({p.connectionType})
-                </button>
-              )
-            })}
+            <button
+              className={`btn btn-sm ${quickMenuOpen ? 'btn-tonal' : 'btn-secondary'}`}
+              onClick={() => setQuickMenuOpen((v) => !v)}
+              aria-expanded={quickMenuOpen}
+              aria-haspopup="menu"
+            >
+              <Monitor size={13} />
+              <span>{t.trayQuickConnect}</span>
+              <ChevronDown size={13} />
+            </button>
+            {quickMenuOpen && (
+              <div
+                className="card"
+                role="menu"
+                style={{
+                  position: 'absolute',
+                  right: 0,
+                  top: 'calc(100% + 4px)',
+                  zIndex: 400,
+                  minWidth: 220,
+                  maxWidth: 320,
+                  maxHeight: 320,
+                  overflowY: 'auto',
+                  padding: 6,
+                  boxShadow: 'var(--shadow-lg)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2
+                }}
+              >
+                {desktopProfiles.map((p) => {
+                  const activeSession =
+                    p.connectionType === 'RDP'
+                      ? rdpSessions.find((s) => s.profileId === p.id)
+                      : vncSessions.find((s) => s.profileId === p.id)
+                  const isOpen = Boolean(activeSession)
+                  return (
+                    <button
+                      key={p.id}
+                      role="menuitem"
+                      className={`btn btn-sm ${isOpen ? 'btn-tonal' : 'btn-ghost'}`}
+                      style={{
+                        width: '100%',
+                        justifyContent: 'space-between',
+                        textAlign: 'left',
+                        padding: '6px 8px'
+                      }}
+                      title={`${p.label} (${p.host})`}
+                      onClick={() => {
+                        setQuickMenuOpen(false)
+                        if (p.connectionType === 'VNC') {
+                          void openVncForProfile(p.id)
+                        } else {
+                          void launchRdpForProfile(p.id)
+                        }
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          minWidth: 0,
+                          flex: 1
+                        }}
+                      >
+                        <span
+                          className={`badge ${p.connectionType === 'RDP' ? 'badge-rdp' : 'badge-vnc'}`}
+                          style={{ fontSize: 10, padding: '1px 5px', flexShrink: 0 }}
+                        >
+                          {p.connectionType}
+                        </span>
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          {p.label}
+                        </span>
+                      </span>
+                      {activeSession && <span className={`status-dot ${activeSession.status}`} />}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
