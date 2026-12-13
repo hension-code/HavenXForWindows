@@ -235,6 +235,8 @@ const zh = {
   rdpClipSyncToLocal: '同步到本机剪贴板',
   rdpClipLockExpired: '远程剪贴板已过期，请在远程重新按 Ctrl+C 复制后再试',
   rdpProxyDiagDetail: '底层连接诊断',
+  rdpResizeUnsupportedHint: '当前主机不支持动态分辨率',
+  rdpReconnectToFit: '按当前尺寸重连',
 
   // SFTP
   sftpTitle: 'SFTP 文件管理',
@@ -576,6 +578,8 @@ const en: typeof zh = {
   rdpClipSyncToLocal: 'Copy to Local Clipboard',
   rdpClipLockExpired: 'Remote clipboard expired. Press Ctrl+C on the remote host again to retry.',
   rdpProxyDiagDetail: 'Connection Diagnostics',
+  rdpResizeUnsupportedHint: 'Host does not support dynamic resolution',
+  rdpReconnectToFit: 'Reconnect to fit',
 
   sftpTitle: 'SFTP File Manager',
   noSftpSessions: 'No SFTP host selected',

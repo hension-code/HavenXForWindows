@@ -83,23 +83,33 @@ function sendToRenderer(channel: string, payload: unknown): void {
   }
 }
 
-function resolveAppIcon(): Electron.NativeImage | undefined {
+function resolveIconFile(fileName: string): string | undefined {
   const candidates = [
-    join(app.getAppPath(), 'build', 'icon.png'),
-    join(process.resourcesPath, 'build', 'icon.png'),
-    join(__dirname, '../../build/icon.png')
+    join(app.getAppPath(), 'build', fileName),
+    join(process.resourcesPath, 'build', fileName),
+    join(__dirname, '../../build', fileName)
   ]
-  for (const p of candidates) {
-    if (existsSync(p)) {
-      try {
-        const img = nativeImage.createFromBuffer(readFileSync(p))
-        if (!img.isEmpty()) return img
-      } catch {
-        // try next candidate
-      }
-    }
+  return candidates.find((p) => existsSync(p))
+}
+
+function resolveAppIcon(): Electron.NativeImage | undefined {
+  const pngPath = resolveIconFile('icon.png')
+  if (!pngPath) return undefined
+  try {
+    const img = nativeImage.createFromBuffer(readFileSync(pngPath))
+    if (!img.isEmpty()) return img
+  } catch {
+    // ignore
   }
   return undefined
+}
+
+function resolveWindowIcon(): string | Electron.NativeImage | undefined {
+  if (process.platform === 'win32') {
+    const icoPath = resolveIconFile('icon.ico')
+    if (icoPath) return icoPath
+  }
+  return resolveAppIcon()
 }
 
 function showAndFocusWindow(): void {
@@ -206,7 +216,7 @@ function openOrUpdatePreviewWindow(payload: PreviewOpenPayload): void {
     frame: false,
     title: payload.target.name,
     backgroundColor: '#0e121c',
-    icon: resolveAppIcon(),
+    icon: resolveWindowIcon(),
     show: false,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -252,7 +262,7 @@ function createWindow(): void {
     frame: false,
     title: 'HavenX',
     backgroundColor: '#131722',
-    icon: resolveAppIcon(),
+    icon: resolveWindowIcon(),
     show: false,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -925,7 +935,9 @@ function wireDomainEvents(): void {
   )
 }
 
-app.setAppUserModelId('com.hension.havenx.windows')
+app.setAppUserModelId(
+  app.isPackaged ? 'com.hension.havenx.windows' : 'com.hension.havenx.windows.dev'
+)
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
 

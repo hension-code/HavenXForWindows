@@ -87,7 +87,7 @@ const SCREEN_SCALE_REAL = 3
 const RESIZE_TOLERANCE_PX = 4
 const RESIZE_DEBOUNCE_MS = 280
 const RESIZE_VERIFY_MS = 950
-const RESIZE_MAX_RETRIES = 2
+const RESIZE_MAX_RETRIES = 1
 
 function clampDesktopDimension(value: number, fallback: number): number {
   const n = Math.round(value)
@@ -272,6 +272,7 @@ export const RdpCanvasView: React.FC<{
   const visibleRef = useRef(visible)
   visibleRef.current = visible
   const lastSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 })
+  const dynamicResizeFailedRef = useRef(false)
   const forcePromptCredsRef = useRef(false)
   const proxyErrorRef = useRef<string | undefined>(session.error)
   proxyErrorRef.current = session.error
@@ -284,6 +285,7 @@ export const RdpCanvasView: React.FC<{
   const [fitWindow, setFitWindow] = useState(true)
   fitWindowRef.current = fitWindow
   const [fullscreen, setFullscreen] = useState(false)
+  const [resizeUnsupportedPrompt, setResizeUnsupportedPrompt] = useState(false)
   const [muted, setMuted] = useState(false)
   const [securityMode, setSecurityMode] = useState<RdpSecurityMode>('nla')
   const [reconnectSeq, setReconnectSeq] = useState(0)
@@ -615,6 +617,8 @@ export const RdpCanvasView: React.FC<{
 
       if (isCanvasSynced(target)) {
         lastSizeRef.current = target
+        dynamicResizeFailedRef.current = false
+        setResizeUnsupportedPrompt(false)
         applyScale()
         return
       }
@@ -622,10 +626,13 @@ export const RdpCanvasView: React.FC<{
       lastSizeRef.current = target
       try {
         uiRef.current.resize(target.width, target.height)
+        // 立刻恢复当前 canvas 真实比例适配，避免 iron-remote-desktop 同步拉伸旧画布造成 1~2 秒视觉闪烁
+        applyScale()
       } catch {
         return
       }
 
+      const maxRetries = dynamicResizeFailedRef.current ? 0 : RESIZE_MAX_RETRIES
       retryTimer = window.setTimeout(() => {
         retryTimer = null
         if (cancelled || !visible || !connectedRef.current || !uiRef.current) return
@@ -633,14 +640,18 @@ export const RdpCanvasView: React.FC<{
         if (!latest) return
         if (isCanvasSynced(latest)) {
           lastSizeRef.current = latest
+          dynamicResizeFailedRef.current = false
+          setResizeUnsupportedPrompt(false)
           applyScale()
           return
         }
-        if (attempt < RESIZE_MAX_RETRIES) {
+        if (attempt < maxRetries) {
           sendAndVerifyResize(attempt + 1)
         } else {
-          // 远端不支持动态改分辨率或持续拒绝时，恢复等比适配避免画面拉伸变形
+          // 远端不支持动态改分辨率（如 Server 2008 R2 / Win7 等），提示一键按当前尺寸重连
+          dynamicResizeFailedRef.current = true
           applyScale()
+          setResizeUnsupportedPrompt(true)
         }
       }, RESIZE_VERIFY_MS)
     }
@@ -659,6 +670,7 @@ export const RdpCanvasView: React.FC<{
       if (isCanvasSynced(target)) {
         clearPendingTimers()
         lastSizeRef.current = target
+        setResizeUnsupportedPrompt(false)
         return
       }
 
@@ -693,7 +705,9 @@ export const RdpCanvasView: React.FC<{
     audioRef.current = audioPlayer
 
     connectedRef.current = false
+    dynamicResizeFailedRef.current = false
     lastSyncedLocalSeqRef.current = -1
+    setResizeUnsupportedPrompt(false)
     setConnState('connecting')
     setErrorMessage(null)
     setErrorDiagDetail(null)
@@ -1407,6 +1421,52 @@ export const RdpCanvasView: React.FC<{
           >
             <Upload size={32} style={{ color: 'var(--primary)' }} />
             <div style={{ fontSize: 15, fontWeight: 600 }}>{t.rdpDropToUpload}</div>
+          </div>
+        )}
+
+        {/* 远端不支持动态分辨率时的底部轻量提示胶囊 */}
+        {connState === 'connected' && resizeUnsupportedPrompt && (
+          <div
+            style={{
+              position: 'absolute',
+              left: '50%',
+              bottom: 14,
+              transform: 'translateX(-50%)',
+              maxWidth: 'calc(100% - 28px)',
+              background: 'var(--surface)',
+              border: '1px solid var(--outline)',
+              borderRadius: 999,
+              boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+              padding: '6px 8px 6px 14px',
+              zIndex: 23,
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10
+            }}
+          >
+            <span style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+              {t.rdpResizeUnsupportedHint}
+            </span>
+            <button
+              className="btn btn-tonal btn-sm"
+              style={{ borderRadius: 999, padding: '3px 10px' }}
+              onClick={() => {
+                setResizeUnsupportedPrompt(false)
+                dynamicResizeFailedRef.current = false
+                setReconnectSeq((n) => n + 1)
+              }}
+            >
+              <RefreshCw size={12} />
+              {t.rdpReconnectToFit}
+            </button>
+            <button
+              className="btn btn-ghost btn-icon"
+              style={{ padding: 2, borderRadius: 999 }}
+              onClick={() => setResizeUnsupportedPrompt(false)}
+            >
+              <X size={13} />
+            </button>
           </div>
         )}
 

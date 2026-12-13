@@ -14,7 +14,7 @@ asarUnpack:
   - node_modules/@koromix/**
 win:
   executableName: HavenX
-  icon: build/icon.png
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
