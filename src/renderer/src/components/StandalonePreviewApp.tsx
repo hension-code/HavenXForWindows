@@ -168,11 +168,29 @@ export const StandalonePreviewApp: React.FC = () => {
     }
     window.addEventListener('beforeunload', onUnload)
 
+    let lastActivityAt = 0
+    const onUserActivity = (): void => {
+      const now = Date.now()
+      if (now - lastActivityAt >= 2000) {
+        lastActivityAt = now
+        window.havenApi.reportUserActivity()
+      }
+    }
+    const activityOpts: AddEventListenerOptions = { passive: true, capture: true }
+    window.addEventListener('mousemove', onUserActivity, activityOpts)
+    window.addEventListener('mousedown', onUserActivity, activityOpts)
+    window.addEventListener('keydown', onUserActivity, activityOpts)
+    window.addEventListener('wheel', onUserActivity, activityOpts)
+
     return () => {
       unsubLoad()
       unsubFs()
       unsubStore()
       window.removeEventListener('beforeunload', onUnload)
+      window.removeEventListener('mousemove', onUserActivity, activityOpts)
+      window.removeEventListener('mousedown', onUserActivity, activityOpts)
+      window.removeEventListener('keydown', onUserActivity, activityOpts)
+      window.removeEventListener('wheel', onUserActivity, activityOpts)
       onUnload()
     }
   }, [loadTarget])

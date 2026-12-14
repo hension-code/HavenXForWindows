@@ -4,6 +4,8 @@ import { dirname, join } from 'path'
 import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import {
   DEFAULT_APP_SETTINGS,
+  normalizeAppLockMode,
+  normalizeLockTimeout,
   normalizeRdpAutoSyncMaxMB,
   normalizeTerminalLocalEchoMode,
   type AppSettings,
@@ -122,6 +124,14 @@ export class HavenStore {
         ...k,
         privateKeyBase64: this.decryptSecret(k.privateKeyBase64) ?? ''
       }))
+      const rawSettings: Partial<AppSettings> = raw.settings ?? {}
+      const hasLegacyPassword = Boolean(rawSettings.appLockHash && rawSettings.appLockSalt)
+      const resolvedAppLockMode =
+        rawSettings.appLockMode !== undefined
+          ? normalizeAppLockMode(rawSettings.appLockMode)
+          : hasLegacyPassword
+            ? 'PASSWORD'
+            : DEFAULT_APP_SETTINGS.appLockMode
       return {
         version: raw.version ?? 1,
         profiles,
@@ -131,12 +141,20 @@ export class HavenStore {
         snippets: raw.snippets ?? empty.snippets,
         settings: {
           ...DEFAULT_APP_SETTINGS,
-          ...(raw.settings ?? {}),
+          ...rawSettings,
+          appLockMode: resolvedAppLockMode,
+          appLockTimeout: normalizeLockTimeout(
+            rawSettings.appLockTimeout ?? DEFAULT_APP_SETTINGS.appLockTimeout
+          ),
+          appLockOnSystemLock:
+            typeof rawSettings.appLockOnSystemLock === 'boolean'
+              ? rawSettings.appLockOnSystemLock
+              : DEFAULT_APP_SETTINGS.appLockOnSystemLock,
           terminalLocalEcho: normalizeTerminalLocalEchoMode(
-            raw.settings?.terminalLocalEcho ?? DEFAULT_APP_SETTINGS.terminalLocalEcho
+            rawSettings.terminalLocalEcho ?? DEFAULT_APP_SETTINGS.terminalLocalEcho
           ),
           rdpAutoSyncMaxMB: normalizeRdpAutoSyncMaxMB(
-            raw.settings?.rdpAutoSyncMaxMB ?? DEFAULT_APP_SETTINGS.rdpAutoSyncMaxMB
+            rawSettings.rdpAutoSyncMaxMB ?? DEFAULT_APP_SETTINGS.rdpAutoSyncMaxMB
           )
         },
         transferHistory: raw.transferHistory ?? [],
@@ -179,6 +197,7 @@ export class HavenStore {
       snippets: [...this.data.snippets].sort((a, b) => a.sortOrder - b.sortOrder),
       settings: {
         ...this.data.settings,
+        appLockHasPassword: Boolean(this.data.settings.appLockHash && this.data.settings.appLockSalt),
         appLockHash: undefined,
         appLockSalt: undefined
       },
@@ -377,27 +396,49 @@ export class HavenStore {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
-    const { appLockHash: _h, appLockSalt: _s, ...safePatch } = patch
+    const {
+      appLockHash: _h,
+      appLockSalt: _s,
+      appLockHasPassword: _hp,
+      ...safePatch
+    } = patch
     if (safePatch.rdpAutoSyncMaxMB !== undefined) {
       safePatch.rdpAutoSyncMaxMB = normalizeRdpAutoSyncMaxMB(safePatch.rdpAutoSyncMaxMB)
     }
     if (safePatch.terminalLocalEcho !== undefined) {
       safePatch.terminalLocalEcho = normalizeTerminalLocalEchoMode(safePatch.terminalLocalEcho)
     }
-    this.data.settings = { ...this.data.settings, ...safePatch }
+    if (safePatch.appLockMode !== undefined) {
+      safePatch.appLockMode = normalizeAppLockMode(safePatch.appLockMode)
+    }
+    if (safePatch.appLockTimeout !== undefined) {
+      safePatch.appLockTimeout = normalizeLockTimeout(safePatch.appLockTimeout)
+    }
+    const nextSettings: AppSettings = { ...this.data.settings, ...safePatch }
+    if (
+      nextSettings.appLockEnabled &&
+      nextSettings.appLockMode === 'PASSWORD' &&
+      (!nextSettings.appLockHash || !nextSettings.appLockSalt)
+    ) {
+      nextSettings.appLockEnabled = false
+    }
+    this.data.settings = nextSettings
     this.persist()
     return this.getSettings()
   }
 
   setAppLockPassword(password: string | null): void {
     if (!password) {
-      this.data.settings.appLockEnabled = false
+      if (this.data.settings.appLockMode === 'PASSWORD') {
+        this.data.settings.appLockEnabled = false
+      }
       this.data.settings.appLockHash = null
       this.data.settings.appLockSalt = null
     } else {
       const salt = randomBytes(16).toString('hex')
       const hash = scryptSync(password, salt, 64).toString('hex')
       this.data.settings.appLockEnabled = true
+      this.data.settings.appLockMode = 'PASSWORD'
       this.data.settings.appLockSalt = salt
       this.data.settings.appLockHash = hash
     }

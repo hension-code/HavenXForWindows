@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { RdpCapturedKeyEvent } from '@shared/rdpKeyboard'
 import type {
+  AppLockState,
   AppSettings,
   BackupImportResult,
   ConnectionProfile,
@@ -21,7 +22,8 @@ import type {
   TransferTask,
   UpdateCheckResult,
   UpdateDownloadProgress,
-  VncSessionInfo
+  VncSessionInfo,
+  WindowsAuthResult
 } from '@shared/types'
 
 export interface HavenApi {
@@ -51,6 +53,12 @@ export interface HavenApi {
   updateSettings: (patch: Partial<AppSettings>) => Promise<HavenStoreSnapshot>
   setAppLockPassword: (password: string | null) => Promise<HavenStoreSnapshot>
   verifyAppLockPassword: (password: string) => Promise<boolean>
+  getAppLockState: () => Promise<AppLockState>
+  lockAppNow: () => Promise<boolean>
+  reportUserActivity: () => void
+  unlockAppWithWindows: () => Promise<WindowsAuthResult>
+  enableWindowsAppLock: () => Promise<{ result: WindowsAuthResult; snapshot: HavenStoreSnapshot }>
+  onAppLockStateChange: (cb: (state: AppLockState) => void) => () => void
   clearTransferHistory: () => Promise<HavenStoreSnapshot>
   onStoreUpdated: (cb: (snapshot: HavenStoreSnapshot) => void) => () => void
 
@@ -238,6 +246,12 @@ const api: HavenApi = {
   updateSettings: (patch) => ipcRenderer.invoke('store:update-settings', patch),
   setAppLockPassword: (password) => ipcRenderer.invoke('store:set-app-lock', password),
   verifyAppLockPassword: (password) => ipcRenderer.invoke('store:verify-app-lock', password),
+  getAppLockState: () => ipcRenderer.invoke('app-lock:get-state'),
+  lockAppNow: () => ipcRenderer.invoke('app-lock:lock'),
+  reportUserActivity: () => ipcRenderer.send('app-lock:activity'),
+  unlockAppWithWindows: () => ipcRenderer.invoke('app-lock:unlock-windows'),
+  enableWindowsAppLock: () => ipcRenderer.invoke('app-lock:enable-windows'),
+  onAppLockStateChange: (cb) => subscribe('app-lock:state-changed', cb),
   clearTransferHistory: () => ipcRenderer.invoke('store:clear-transfer-history'),
   onStoreUpdated: (cb) => subscribe('store:updated', cb),
 

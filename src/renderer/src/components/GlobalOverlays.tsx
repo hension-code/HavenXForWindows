@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   Cable,
+  Fingerprint,
   Folder,
   KeyRound,
   Lock,
@@ -20,7 +21,7 @@ import appIconUrl from '../assets/icon.png'
 import { useApp } from '../context/AppContext'
 
 export const TitleBar: React.FC = () => {
-  const { t, snapshot, lockApp } = useApp()
+  const { t, snapshot, isLocked, lockApp } = useApp()
   const [maximized, setMaximized] = useState(false)
 
   useEffect(() => {
@@ -42,7 +43,7 @@ export const TitleBar: React.FC = () => {
         </span>
       </div>
       <div className="titlebar-controls">
-        {snapshot.settings.appLockEnabled && (
+        {snapshot.settings.appLockEnabled && !isLocked && (
           <button
             className="titlebar-btn"
             title={t.appLockNow}
@@ -164,7 +165,9 @@ export const GlobalModalsAndToasts: React.FC = () => {
     appDialog,
     resolveAppDialog,
     isLocked,
+    isAuthenticatingLock,
     unlockApp,
+    unlockAppWithWindows,
     commandPaletteOpen,
     setCommandPaletteOpen,
     toasts
@@ -174,6 +177,8 @@ export const GlobalModalsAndToasts: React.FC = () => {
   const [dialogInput, setDialogInput] = useState('')
   const [unlockInput, setUnlockInput] = useState('')
   const [unlockError, setUnlockError] = useState(false)
+  const [windowsUnlockFeedback, setWindowsUnlockFeedback] = useState<string | null>(null)
+  const [fallbackPasswordMode, setFallbackPasswordMode] = useState(false)
   const [paletteQuery, setPaletteQuery] = useState('')
   const [paletteIndex, setPaletteIndex] = useState(0)
 
@@ -279,6 +284,45 @@ export const GlobalModalsAndToasts: React.FC = () => {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [appDialog, resolveAppDialog])
+
+  const isWindowsLockMode =
+    snapshot.settings.appLockMode === 'WINDOWS' && !fallbackPasswordMode
+
+  useEffect(() => {
+    if (!isLocked) {
+      setUnlockInput('')
+      setUnlockError(false)
+      setWindowsUnlockFeedback(null)
+      setFallbackPasswordMode(false)
+    }
+  }, [isLocked])
+
+  const handleWindowsUnlock = async (): Promise<void> => {
+    if (isAuthenticatingLock) return
+    setWindowsUnlockFeedback(null)
+    const result = await unlockAppWithWindows()
+    if (result.status === 'verified') {
+      setWindowsUnlockFeedback(null)
+    } else if (result.status === 'canceled') {
+      setWindowsUnlockFeedback(t.appLockVerifyCanceled)
+    } else if (result.status === 'unavailable') {
+      setWindowsUnlockFeedback(t.appLockVerifyUnavailable)
+    } else {
+      setWindowsUnlockFeedback(t.appLockVerifyFailed)
+    }
+  }
+
+  useEffect(() => {
+    if (!isLocked || !isWindowsLockMode) return
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.key === 'Enter' || e.key === ' ') && !isAuthenticatingLock) {
+        e.preventDefault()
+        void handleWindowsUnlock()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isLocked, isWindowsLockMode, isAuthenticatingLock])
 
   const handleUnlock = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -427,31 +471,94 @@ export const GlobalModalsAndToasts: React.FC = () => {
       {/* App Lock Overlay */}
       {isLocked && (
         <div className="lock-overlay">
-          <form className="lock-card" onSubmit={(e) => void handleUnlock(e)}>
-            <div className="empty-icon">
-              <Lock size={28} />
-            </div>
-            <h2 style={{ fontSize: 18, fontWeight: 600 }}>{t.unlockTitle}</h2>
-            <input
-              className="input"
-              type="password"
-              autoFocus
-              placeholder={t.unlockPlaceholder}
-              value={unlockInput}
-              onChange={(e) => {
-                setUnlockInput(e.target.value)
-                setUnlockError(false)
-              }}
-            />
-            {unlockError && (
-              <div style={{ color: 'var(--error)', fontSize: 12, width: '100%' }}>
-                {t.unlockWrongPassword}
+          {isWindowsLockMode ? (
+            <div className="lock-card">
+              <div className="empty-icon">
+                <Fingerprint size={28} />
               </div>
-            )}
-            <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
-              {t.unlockButton}
-            </button>
-          </form>
+              <h2 style={{ fontSize: 18, fontWeight: 600 }}>{t.unlockTitle}</h2>
+              <p
+                style={{
+                  color: 'var(--text-muted)',
+                  fontSize: 12.5,
+                  textAlign: 'center',
+                  lineHeight: 1.5
+                }}
+              >
+                {t.unlockWindowsDesc}
+              </p>
+              {windowsUnlockFeedback && (
+                <div
+                  style={{
+                    color: 'var(--warning)',
+                    fontSize: 12,
+                    width: '100%',
+                    textAlign: 'center',
+                    lineHeight: 1.45
+                  }}
+                >
+                  {windowsUnlockFeedback}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ width: '100%' }}
+                disabled={isAuthenticatingLock}
+                onClick={() => void handleWindowsUnlock()}
+              >
+                <ShieldCheck size={16} />
+                <span>{isAuthenticatingLock ? t.appLockVerifying : t.unlockWindowsButton}</span>
+              </button>
+              {snapshot.settings.appLockHasPassword && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setFallbackPasswordMode(true)
+                    setUnlockError(false)
+                  }}
+                >
+                  {t.appLockMethodPassword}
+                </button>
+              )}
+            </div>
+          ) : (
+            <form className="lock-card" onSubmit={(e) => void handleUnlock(e)}>
+              <div className="empty-icon">
+                <Lock size={28} />
+              </div>
+              <h2 style={{ fontSize: 18, fontWeight: 600 }}>{t.unlockTitle}</h2>
+              <input
+                className="input"
+                type="password"
+                autoFocus
+                placeholder={t.unlockPlaceholder}
+                value={unlockInput}
+                onChange={(e) => {
+                  setUnlockInput(e.target.value)
+                  setUnlockError(false)
+                }}
+              />
+              {unlockError && (
+                <div style={{ color: 'var(--error)', fontSize: 12, width: '100%' }}>
+                  {t.unlockWrongPassword}
+                </div>
+              )}
+              <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
+                {t.unlockButton}
+              </button>
+              {snapshot.settings.appLockMode === 'WINDOWS' && fallbackPasswordMode && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setFallbackPasswordMode(false)}
+                >
+                  {t.unlockWindowsButton}
+                </button>
+              )}
+            </form>
+          )}
         </div>
       )}
 

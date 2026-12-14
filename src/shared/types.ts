@@ -10,7 +10,32 @@ export type ThemeMode = 'SYSTEM' | 'LIGHT' | 'DARK'
 
 export type LanguageMode = 'SYSTEM' | 'ENGLISH' | 'CHINESE_SIMPLIFIED'
 
-export type LockTimeout = 'IMMEDIATE' | 'THIRTY_SECONDS' | 'ONE_MINUTE' | 'FIVE_MINUTES' | 'NEVER'
+export type AppLockMode = 'WINDOWS' | 'PASSWORD'
+
+export type LockTimeout =
+  | 'ONE_MINUTE'
+  | 'THREE_MINUTES'
+  | 'FIVE_MINUTES'
+  | 'TEN_MINUTES'
+  | 'FIFTEEN_MINUTES'
+  | 'THIRTY_MINUTES'
+  | 'ONE_HOUR'
+  | 'NEVER'
+
+export type WindowsAuthResultStatus = 'verified' | 'canceled' | 'failed' | 'unavailable'
+
+export interface WindowsAuthResult {
+  status: WindowsAuthResultStatus
+  method?: 'windows_hello' | 'credui'
+  message?: string
+}
+
+export interface AppLockState {
+  locked: boolean
+  enabled: boolean
+  mode: AppLockMode
+  authenticating: boolean
+}
 
 export type TerminalColorSchemeId =
   | 'HAVEN'
@@ -124,7 +149,10 @@ export interface AppSettings {
   /** RDP 远程复制文件自动同步到本机剪贴板的大小阈值（MB），0 表示始终手动确认 */
   rdpAutoSyncMaxMB: number
   appLockEnabled: boolean
+  appLockMode: AppLockMode
   appLockTimeout: LockTimeout
+  appLockOnSystemLock: boolean
+  appLockHasPassword?: boolean
   appLockHash?: string | null
   appLockSalt?: string | null
 }
@@ -147,6 +175,51 @@ export function normalizeTerminalLocalEchoMode(value: unknown): TerminalLocalEch
   return 'AUTO'
 }
 
+export const LOCK_TIMEOUT_VALUES: readonly LockTimeout[] = [
+  'ONE_MINUTE',
+  'THREE_MINUTES',
+  'FIVE_MINUTES',
+  'TEN_MINUTES',
+  'FIFTEEN_MINUTES',
+  'THIRTY_MINUTES',
+  'ONE_HOUR',
+  'NEVER'
+] as const
+
+export function normalizeAppLockMode(value: unknown): AppLockMode {
+  if (value === 'PASSWORD' || value === 'WINDOWS') return value
+  return 'WINDOWS'
+}
+
+export function normalizeLockTimeout(value: unknown): LockTimeout {
+  if (value === 'IMMEDIATE' || value === 'THIRTY_SECONDS') return 'ONE_MINUTE'
+  if (typeof value === 'string' && (LOCK_TIMEOUT_VALUES as readonly string[]).includes(value)) {
+    return value as LockTimeout
+  }
+  return 'FIVE_MINUTES'
+}
+
+export function lockTimeoutToMs(timeout: LockTimeout): number {
+  switch (timeout) {
+    case 'ONE_MINUTE':
+      return 60_000
+    case 'THREE_MINUTES':
+      return 3 * 60_000
+    case 'FIVE_MINUTES':
+      return 5 * 60_000
+    case 'TEN_MINUTES':
+      return 10 * 60_000
+    case 'FIFTEEN_MINUTES':
+      return 15 * 60_000
+    case 'THIRTY_MINUTES':
+      return 30 * 60_000
+    case 'ONE_HOUR':
+      return 60 * 60_000
+    case 'NEVER':
+      return Number.POSITIVE_INFINITY
+  }
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'DARK',
   languageMode: 'SYSTEM',
@@ -164,7 +237,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sftpLastPaths: {},
   rdpAutoSyncMaxMB: RDP_AUTO_SYNC_DEFAULT_MB,
   appLockEnabled: false,
+  appLockMode: 'WINDOWS',
   appLockTimeout: 'FIVE_MINUTES',
+  appLockOnSystemLock: true,
   appLockHash: null,
   appLockSalt: null
 }

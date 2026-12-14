@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   shell,
   Tray
 } from 'electron'
@@ -14,6 +15,7 @@ import { homedir } from 'os'
 import { basename, extname, join, posix as posixPath, resolve as resolvePath } from 'path'
 import { getTranslations } from '@shared/i18n'
 import type {
+  AppLockState,
   AppSettings,
   ConnectionProfile,
   PortForwardRule,
@@ -26,6 +28,8 @@ import { RdpClipboardBridge } from './desktop/rdpClipboardBridge'
 import { RdpLauncherManager } from './desktop/rdpLauncher'
 import { VncBridgeManager } from './desktop/vncBridge'
 import { discoverLanHosts } from './network/discovery'
+import { AppLockManager } from './security/appLockManager'
+import { verifyWindowsUserIdentity } from './security/windowsAuth'
 import { guessMimeType, LocalMediaPreviewServer } from './sftp/mediaServer'
 import { SftpManager } from './sftp/sftpManager'
 import { SmbManager } from './smb/smbManager'
@@ -42,10 +46,12 @@ import { checkForUpdates, downloadInstaller } from './updater/updateChecker'
 
 let mainWindow: BrowserWindow | null = null
 let previewWindow: BrowserWindow | null = null
+let previewHiddenByLock = false
 let latestPreviewPayload: PreviewOpenPayload | null = null
 let tray: Tray | null = null
 let isQuitting = false
 let store: HavenStore
+let appLockManager: AppLockManager
 let sshManager: SshManager
 let sftpManager: SftpManager
 let smbManager: SmbManager
@@ -155,7 +161,9 @@ function rebuildTrayMenu(): void {
           label: `[${p.connectionType}] ${p.label} (${p.host})`,
           click: () => {
             showAndFocusWindow()
-            sendToRenderer('tray:quick-connect', p.id)
+            if (!appLockManager?.isLocked()) {
+              sendToRenderer('tray:quick-connect', p.id)
+            }
           }
         }))
       : [{ label: t.trayNoConnections, enabled: false }]
@@ -169,7 +177,9 @@ function rebuildTrayMenu(): void {
           { type: 'separator' as const },
           {
             label: t.trayLock,
-            click: () => sendToRenderer('tray:lock', undefined)
+            click: () => {
+              appLockManager?.lock()
+            }
           }
         ]
       : []),
@@ -407,7 +417,17 @@ function registerIpcHandlers(): void {
     return store.getSnapshot()
   })
   ipcMain.handle('store:update-settings', (_e, patch: Partial<AppSettings>) => {
+    if (
+      appLockManager.isLocked() &&
+      (patch.appLockEnabled !== undefined ||
+        patch.appLockMode !== undefined ||
+        patch.appLockTimeout !== undefined ||
+        patch.appLockOnSystemLock !== undefined)
+    ) {
+      throw new Error('Cannot modify lock settings while HavenX is locked')
+    }
     store.updateSettings(patch)
+    appLockManager.syncSettings()
     rebuildTrayMenu()
     const snap = store.getSnapshot()
     if (previewWindow && !previewWindow.isDestroyed()) {
@@ -416,13 +436,51 @@ function registerIpcHandlers(): void {
     return snap
   })
   ipcMain.handle('store:set-app-lock', (_e, password: string | null) => {
+    if (appLockManager.isLocked()) {
+      throw new Error('Cannot modify lock password while HavenX is locked')
+    }
     store.setAppLockPassword(password)
+    appLockManager.syncSettings()
     rebuildTrayMenu()
     return store.getSnapshot()
   })
-  ipcMain.handle('store:verify-app-lock', (_e, password: string) =>
-    store.verifyAppLockPassword(password)
-  )
+  ipcMain.handle('store:verify-app-lock', (_e, password: string) => {
+    if (appLockManager.isLocked()) {
+      return appLockManager.unlockWithPassword(password)
+    }
+    return store.verifyAppLockPassword(password)
+  })
+  ipcMain.handle('app-lock:get-state', () => appLockManager.getState())
+  ipcMain.handle('app-lock:lock', () => appLockManager.lock())
+  ipcMain.on('app-lock:activity', () => {
+    appLockManager?.recordActivity()
+  })
+  ipcMain.handle('app-lock:unlock-windows', async () => {
+    const t = getTranslations(store.getSettings().languageMode, app.getLocale())
+    const result = await appLockManager.unlockWithWindows('HavenX', t.appLockVerifyUnlockPrompt)
+    recoverWindowFocus()
+    return result
+  })
+  ipcMain.handle('app-lock:enable-windows', async () => {
+    if (appLockManager.isLocked()) {
+      return {
+        result: { status: 'failed' as const, message: 'App is locked' },
+        snapshot: store.getSnapshot()
+      }
+    }
+    const t = getTranslations(store.getSettings().languageMode, app.getLocale())
+    const result = await appLockManager.verifyWindowsIdentity('HavenX', t.appLockVerifyEnablePrompt)
+    recoverWindowFocus()
+    if (result.status === 'verified') {
+      store.updateSettings({ appLockEnabled: true, appLockMode: 'WINDOWS' })
+      appLockManager.syncSettings()
+      rebuildTrayMenu()
+      const snap = store.getSnapshot()
+      sendToRenderer('store:updated', snap)
+      return { result, snapshot: snap }
+    }
+    return { result, snapshot: store.getSnapshot() }
+  })
   ipcMain.handle('store:clear-transfer-history', () => {
     store.clearTransferHistory()
     return store.getSnapshot()
@@ -696,6 +754,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('rdp:close', (_e, sessionId: string) => rdpManager.closeRdpSession(sessionId))
   ipcMain.handle('rdp:list', () => rdpManager.getSessions())
   ipcMain.handle('rdp:set-keyboard-grab', (_e, enable: boolean) => {
+    if (enable && appLockManager?.isLocked()) {
+      return false
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       rdpKeyboardHook.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
     }
@@ -846,6 +907,7 @@ function registerIpcHandlers(): void {
 
   // Standalone Preview Window
   ipcMain.handle('preview:open', (_e, payload: PreviewOpenPayload) => {
+    if (appLockManager?.isLocked()) return
     openOrUpdatePreviewWindow(payload)
   })
   ipcMain.handle('preview:get-initial', () => latestPreviewPayload)
@@ -927,12 +989,34 @@ function wireDomainEvents(): void {
     sendToRenderer('rdp:external-exit', payload)
     recoverWindowFocus()
   })
-  rdpKeyboardHook.on('key', (ev) => sendToRenderer('rdp:captured-key', ev))
+  rdpKeyboardHook.on('key', (ev) => {
+    appLockManager?.recordActivity()
+    sendToRenderer('rdp:captured-key', ev)
+  })
   rdpKeyboardHook.on('escape', () => sendToRenderer('rdp:keyboard-grab-escaped', undefined))
   rdpKeyboardHook.on('release', () => sendToRenderer('rdp:keyboard-grab-release', undefined))
   rdpClipboardBridge.on('local-clipboard-change', (snapshot) =>
     sendToRenderer('rdp:local-clipboard-files', snapshot)
   )
+
+  appLockManager.on('state-changed', (state: AppLockState) => {
+    sendToRenderer('app-lock:state-changed', state)
+    if (state.locked) {
+      if (rdpKeyboardHook?.isGrabEnabled()) {
+        rdpKeyboardHook.setGrabEnabled(false)
+        sendToRenderer('rdp:keyboard-grab-release', undefined)
+      }
+      if (previewWindow && !previewWindow.isDestroyed() && previewWindow.isVisible()) {
+        previewHiddenByLock = true
+        previewWindow.hide()
+      }
+    } else if (previewHiddenByLock) {
+      previewHiddenByLock = false
+      if (previewWindow && !previewWindow.isDestroyed()) {
+        previewWindow.show()
+      }
+    }
+  })
 }
 
 app.setAppUserModelId(
@@ -950,6 +1034,17 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(() => {
     store = new HavenStore()
+    appLockManager = new AppLockManager({
+      getSettings: () => store.getSettings(),
+      verifyPassword: (password) => store.verifyAppLockPassword(password),
+      authenticateWindows: ({ caption, message }) =>
+        verifyWindowsUserIdentity({
+          hwndBuffer:
+            mainWindow && !mainWindow.isDestroyed() ? mainWindow.getNativeWindowHandle() : null,
+          caption,
+          message
+        })
+    })
     sshManager = new SshManager(store)
     sftpManager = new SftpManager(store, sshManager)
     smbManager = new SmbManager(store, sshManager)
@@ -965,6 +1060,13 @@ if (!gotSingleInstanceLock) {
 
     registerIpcHandlers()
     wireDomainEvents()
+    appLockManager.startTimer()
+    powerMonitor.on('lock-screen', () => {
+      appLockManager.handleSystemLockOrSuspend()
+    })
+    powerMonitor.on('suspend', () => {
+      appLockManager.handleSystemLockOrSuspend()
+    })
     createTray()
     createWindow()
 
@@ -982,6 +1084,7 @@ app.on('before-quit', () => {
   }
   tray?.destroy()
   tray = null
+  appLockManager?.dispose()
   rdpKeyboardHook?.dispose()
   rdpClipboardBridge?.dispose()
   rdpManager?.disposeAll()

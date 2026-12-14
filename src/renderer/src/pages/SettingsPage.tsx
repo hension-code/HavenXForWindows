@@ -1,10 +1,24 @@
 import React, { useState } from 'react'
-import { Download, ExternalLink, Lock, Plus, RefreshCw, Shield, Trash2, Upload } from 'lucide-react'
+import {
+  Download,
+  ExternalLink,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  Upload
+} from 'lucide-react'
 import { TERMINAL_COLOR_SCHEMES, TERMINAL_FONT_FAMILIES } from '@shared/themes'
 import {
+  normalizeAppLockMode,
+  normalizeLockTimeout,
   normalizeRdpAutoSyncMaxMB,
   normalizeTerminalLocalEchoMode,
   RDP_AUTO_SYNC_PRESETS_MB,
+  type AppLockMode,
   type LanguageMode,
   type LockTimeout,
   type SessionManagerType,
@@ -42,11 +56,14 @@ export const SettingsPage: React.FC = () => {
   const [backupPwd, setBackupPwd] = useState('')
   const [backupBusy, setBackupBusy] = useState(false)
 
-  // App lock password prompt
+  // App lock state
   const [lockModalOpen, setLockModalOpen] = useState(false)
   const [newLockPwd, setNewLockPwd] = useState('')
+  const [verifyingWindows, setVerifyingWindows] = useState(false)
 
   const s = snapshot.settings
+  const lockMode: AppLockMode = normalizeAppLockMode(s.appLockMode)
+  const lockTimeout: LockTimeout = normalizeLockTimeout(s.appLockTimeout)
 
   const handleAddSnippet = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -96,6 +113,68 @@ export const SettingsPage: React.FC = () => {
     setSnapshot(snap)
     setNewLockPwd('')
     setLockModalOpen(false)
+    pushToast(t.appLockEnableSuccess)
+  }
+
+  const triggerWindowsEnable = async (): Promise<void> => {
+    if (verifyingWindows) return
+    setVerifyingWindows(true)
+    try {
+      const { result, snapshot: nextSnap } = await window.havenApi.enableWindowsAppLock()
+      setSnapshot(nextSnap)
+      if (result.status === 'verified') {
+        pushToast(t.appLockEnableSuccess)
+      } else if (result.status === 'canceled') {
+        pushToast(t.appLockVerifyCanceled, 'warning')
+      } else if (result.status === 'unavailable') {
+        pushToast(t.appLockVerifyUnavailable, 'error')
+      } else {
+        pushToast(t.appLockVerifyFailed, 'error')
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setVerifyingWindows(false)
+    }
+  }
+
+  const handleToggleAutoLock = async (enabled: boolean): Promise<void> => {
+    if (!enabled) {
+      await updateSettings({ appLockEnabled: false })
+      return
+    }
+    if (lockMode === 'WINDOWS') {
+      await triggerWindowsEnable()
+      return
+    }
+    if (s.appLockHasPassword) {
+      await updateSettings({ appLockEnabled: true, appLockMode: 'PASSWORD' })
+      pushToast(t.appLockEnableSuccess)
+    } else {
+      setNewLockPwd('')
+      setLockModalOpen(true)
+    }
+  }
+
+  const handleSelectLockMode = async (mode: AppLockMode): Promise<void> => {
+    if (mode === lockMode) return
+    if (mode === 'WINDOWS') {
+      if (s.appLockEnabled) {
+        await triggerWindowsEnable()
+      } else {
+        await updateSettings({ appLockMode: 'WINDOWS' })
+      }
+      return
+    }
+    // mode === 'PASSWORD'
+    if (s.appLockHasPassword) {
+      await updateSettings({ appLockMode: 'PASSWORD' })
+    } else if (s.appLockEnabled) {
+      setNewLockPwd('')
+      setLockModalOpen(true)
+    } else {
+      await updateSettings({ appLockMode: 'PASSWORD' })
+    }
   }
 
   return (
@@ -542,65 +621,148 @@ export const SettingsPage: React.FC = () => {
           {tab === 'security' && (
             <>
               {/* App Lock */}
-              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
                   <div>
                     <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
                       <Lock size={16} color="var(--primary)" />
-                      {t.appLockTitle}
+                      <span>{t.appLockTitle}</span>
+                      <span className={`badge ${s.appLockEnabled ? 'badge-ssh' : 'badge-muted'}`}>
+                        {s.appLockEnabled ? t.enabled : t.disabled}
+                      </span>
                     </div>
-                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
                       {t.appLockDesc}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {s.appLockEnabled ? (
-                      <>
-                        <button className="btn btn-secondary btn-sm" onClick={lockApp}>
-                          {t.appLockNow}
-                        </button>
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => setLockModalOpen(true)}
-                        >
-                          {t.appLockChangePassword}
-                        </button>
-                        <button
-                          className="btn btn-danger btn-sm"
-                          onClick={async () => {
-                            const snap = await window.havenApi.setAppLockPassword(null)
-                            setSnapshot(snap)
-                          }}
-                        >
-                          {t.appLockDisable}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        className="btn btn-primary btn-sm"
-                        onClick={() => setLockModalOpen(true)}
-                      >
-                        {t.appLockSetPassword}
-                      </button>
-                    )}
+                  {s.appLockEnabled && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={lockApp}
+                    >
+                      <Lock size={13} />
+                      <span>{t.appLockNow}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={s.appLockEnabled}
+                      disabled={verifyingWindows}
+                      onChange={(e) => void handleToggleAutoLock(e.target.checked)}
+                    />
+                    <span style={{ fontWeight: 500 }}>
+                      {verifyingWindows ? t.appLockVerifying : t.appLockEnableToggle}
+                    </span>
+                  </label>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', paddingLeft: 24, lineHeight: 1.45 }}>
+                    {t.appLockEnableHint}
                   </div>
                 </div>
+
+                {/* Unlock Method Selector */}
+                <div
+                  style={{
+                    borderTop: '1px solid var(--outline-subtle)',
+                    paddingTop: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <label className="form-label" style={{ margin: 0 }}>
+                      {t.appLockMethodLabel}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={`chip ${lockMode === 'WINDOWS' ? 'active' : ''}`}
+                        disabled={verifyingWindows}
+                        onClick={() => void handleSelectLockMode('WINDOWS')}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      >
+                        <Fingerprint size={13} />
+                        <span>{t.appLockMethodWindows}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`chip ${lockMode === 'PASSWORD' ? 'active' : ''}`}
+                        disabled={verifyingWindows}
+                        onClick={() => void handleSelectLockMode('PASSWORD')}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      >
+                        <KeyRound size={13} />
+                        <span>{t.appLockMethodPassword}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                    {lockMode === 'WINDOWS'
+                      ? t.appLockMethodWindowsHint
+                      : t.appLockMethodPasswordHint}
+                  </div>
+                  {lockMode === 'PASSWORD' && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setNewLockPwd('')
+                          setLockModalOpen(true)
+                        }}
+                      >
+                        {s.appLockHasPassword ? t.appLockChangePassword : t.appLockSetPassword}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 {s.appLockEnabled && (
-                  <div className="form-group" style={{ maxWidth: 260 }}>
-                    <label className="form-label">{t.appLockTimeout}</label>
-                    <select
-                      className="select"
-                      value={s.appLockTimeout}
-                      onChange={(e) =>
-                        void updateSettings({ appLockTimeout: e.target.value as LockTimeout })
-                      }
-                    >
-                      <option value="IMMEDIATE">{t.timeoutImmediate}</option>
-                      <option value="THIRTY_SECONDS">{t.timeout30s}</option>
-                      <option value="ONE_MINUTE">{t.timeout1m}</option>
-                      <option value="FIVE_MINUTES">{t.timeout5m}</option>
-                      <option value="NEVER">{t.timeoutNever}</option>
-                    </select>
+                  <div
+                    style={{
+                      borderTop: '1px solid var(--outline-subtle)',
+                      paddingTop: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 12
+                    }}
+                  >
+                    <div className="form-group" style={{ maxWidth: 300 }}>
+                      <label className="form-label">{t.appLockTimeout}</label>
+                      <select
+                        className="select"
+                        value={lockTimeout}
+                        onChange={(e) =>
+                          void updateSettings({ appLockTimeout: e.target.value as LockTimeout })
+                        }
+                      >
+                        <option value="ONE_MINUTE">{t.timeout1m}</option>
+                        <option value="THREE_MINUTES">{t.timeout3m}</option>
+                        <option value="FIVE_MINUTES">{t.timeout5m}</option>
+                        <option value="TEN_MINUTES">{t.timeout10m}</option>
+                        <option value="FIFTEEN_MINUTES">{t.timeout15m}</option>
+                        <option value="THIRTY_MINUTES">{t.timeout30m}</option>
+                        <option value="ONE_HOUR">{t.timeout1h}</option>
+                        <option value="NEVER">{t.timeoutNever}</option>
+                      </select>
+                    </div>
+
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={s.appLockOnSystemLock}
+                        onChange={(e) =>
+                          void updateSettings({ appLockOnSystemLock: e.target.checked })
+                        }
+                      />
+                      <span>{t.appLockOnSystemLock}</span>
+                    </label>
                   </div>
                 )}
               </div>

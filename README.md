@@ -27,7 +27,7 @@
   - **RDP**：内置基于 IronRDP (WASM) + 本地 RDCleanPath 代理的应用内嵌多标签渲染（支持 H.264 硬件解码、动态分辨率自适应、远程音频播放、**类原生 `mstsc` 双向剪贴板文字/图片/文件及文件夹直接 `Ctrl+C`/`Ctrl+V` 复制粘贴**（支持自定义自动同步大小阈值与拖拽上传）、**Windows 独占键盘系统快捷键捕获**（`Win+*`、`Alt+Tab` 等）、SSH 自动隧道转发、凭据自动加密记住与多级 TLS 兼容回退）；同时保留一键切出 Windows 原生 `mstsc.exe` 免密全屏，并在关闭外部窗口后自动无缝重连回应用内嵌画布。
 - **统一文件管理与独立桌面预览（Files：SFTP & SMB）**：支持 SFTP 与 SMB（含 SMB over SSH 隧道）多服务器浏览、路径直达输入框、当前目录文件名实时过滤、面包屑与目录收藏夹、拖拽上传、实时传输队列与历史记录；内置**远程文本编辑器**，图片与音视频支持**脱离主程序的独立桌面预览窗口**（支持窗口置顶、原生全屏、倍速下拉、画中画、滚轮缩放拖拽旋转与同目录列表切换）。
 - **SSH 密钥管理（Keys）**：本地生成 Ed25519 / RSA (2048/4096) / ECDSA (P-256/P-384) 密钥对，导入 PEM/OpenSSH 私钥，一键复制公钥与部署到主机。
-- **桌面常驻、安全与跨端备份（Tray & Settings）**：支持系统托盘常驻、严格单实例秒唤醒、连接审计日志、Windows DPAPI 本地加密存储、主密码应用锁、零遥测，并与 **[HavenX for Android](https://github.com/hension-code/HavenX)** 字节级兼容 `HAVEN_BACKUP_V1` 加密备份互导。
+- **桌面常驻、安全与跨端备份（Tray & Settings）**：支持系统托盘常驻、严格单实例秒唤醒、连接审计日志、Windows DPAPI 本地加密存储、**自动锁定（支持 Windows Hello 生物识别 / PIN / 开机密码与独立主密码双模式，覆盖启动锁定、空闲超时、电脑锁屏/休眠及手动上锁）**、零遥测，并与 **[HavenX for Android](https://github.com/hension-code/HavenX)** 字节级兼容 `HAVEN_BACKUP_V1` 加密备份互导。
 
 ## 下载与构建
 

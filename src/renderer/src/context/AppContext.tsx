@@ -22,7 +22,8 @@ import {
   type TransferTask,
   type UpdateCheckResult,
   type UpdateDownloadProgress,
-  type VncSessionInfo
+  type VncSessionInfo,
+  type WindowsAuthResult
 } from '@shared/types'
 
 export interface ToastItem {
@@ -98,8 +99,10 @@ interface AppContextValue {
   ) => Promise<string | null>
   resolveAppDialog: (result: boolean | string | null) => void
   isLocked: boolean
+  isAuthenticatingLock: boolean
   lockApp: () => void
   unlockApp: (password: string) => Promise<boolean>
+  unlockAppWithWindows: () => Promise<WindowsAuthResult>
   commandPaletteOpen: boolean
   setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>
 
@@ -138,21 +141,6 @@ const EMPTY_SNAPSHOT: HavenStoreSnapshot = {
 
 const AppContext = createContext<AppContextValue | null>(null)
 
-function timeoutToMs(timeout: AppSettings['appLockTimeout']): number {
-  switch (timeout) {
-    case 'IMMEDIATE':
-      return 5_000
-    case 'THIRTY_SECONDS':
-      return 30_000
-    case 'ONE_MINUTE':
-      return 60_000
-    case 'FIVE_MINUTES':
-      return 300_000
-    case 'NEVER':
-      return Number.POSITIVE_INFINITY
-  }
-}
-
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [snapshot, setSnapshot] = useState<HavenStoreSnapshot>(EMPTY_SNAPSHOT)
   const [activeScreen, setActiveScreen] = useState<NavScreen>('connections')
@@ -181,12 +169,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [appDialog, setAppDialog] = useState<AppDialogState | null>(null)
   const dialogResolverRef = useRef<((result: boolean | string | null) => void) | null>(null)
   const [isLocked, setIsLocked] = useState<boolean>(false)
+  const [isAuthenticatingLock, setIsAuthenticatingLock] = useState<boolean>(false)
+  const isLockedRef = useRef<boolean>(false)
+  isLockedRef.current = isLocked
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false)
-  const [appVersion, setAppVersion] = useState<string>('1.4.9')
+  const [appVersion, setAppVersion] = useState<string>('1.5.0')
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false)
   const [updateDownload, setUpdateDownload] = useState<UpdateDownloadProgress | null>(null)
-  const lastActivityRef = useRef<number>(Date.now())
   const snapshotRef = useRef<HavenStoreSnapshot>(EMPTY_SNAPSHOT)
   snapshotRef.current = snapshot
 
@@ -208,8 +198,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     let mounted = true
     void (async () => {
-      const [snap, terms, vncs, rdps, transfers, ver] = await Promise.all([
+      const [snap, lockState, terms, vncs, rdps, transfers, ver] = await Promise.all([
         window.havenApi.getSnapshot(),
+        window.havenApi.getAppLockState(),
         window.havenApi.listTerminals(),
         window.havenApi.vncList(),
         window.havenApi.rdpList(),
@@ -219,9 +210,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!mounted) return
       setAppVersion(ver)
       setSnapshot(snap)
-      if (snap.settings.appLockEnabled) {
-        setIsLocked(true)
-      }
+      setIsLocked(lockState.locked)
+      setIsAuthenticatingLock(lockState.authenticating)
       setTerminalSessions(terms)
       setVncSessions(vncs)
       setRdpSessions(rdps)
@@ -304,9 +294,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setRdpSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
         setActiveDesktopKey((cur) => (cur === `rdp:${sessionId}` ? null : cur))
       }),
+      window.havenApi.onAppLockStateChange((state) => {
+        setIsLocked(state.locked)
+        setIsAuthenticatingLock(state.authenticating)
+        if (state.locked) {
+          setCommandPaletteOpen(false)
+        }
+      }),
       window.havenApi.onTrayLock(() => {
         if (snapshotRef.current.settings.appLockEnabled) {
-          setIsLocked(true)
+          void window.havenApi.lockAppNow()
         }
       }),
       window.havenApi.onUpdateDownloadProgress((progress) => {
@@ -315,6 +312,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ]
 
     const onGlobalKey = (e: KeyboardEvent): void => {
+      if (isLockedRef.current) return
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
         e.preventDefault()
         setCommandPaletteOpen((v) => !v)
@@ -345,30 +343,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     document.documentElement.setAttribute('data-theme', resolvedTheme)
   }, [resolvedTheme])
 
-  // Idle auto-lock timer
+  // Report user activity (throttled) to main-process idle auto-lock manager
   useEffect(() => {
-    if (!snapshot.settings.appLockEnabled) return
+    if (!snapshot.settings.appLockEnabled || isLocked) return
+    let lastReportedAt = 0
     const markActive = (): void => {
-      lastActivityRef.current = Date.now()
-    }
-    window.addEventListener('mousemove', markActive)
-    window.addEventListener('keydown', markActive)
-    window.addEventListener('mousedown', markActive)
-
-    const timer = window.setInterval(() => {
-      const limit = timeoutToMs(snapshot.settings.appLockTimeout)
-      if (!isLocked && Number.isFinite(limit) && Date.now() - lastActivityRef.current >= limit) {
-        setIsLocked(true)
+      const now = Date.now()
+      if (now - lastReportedAt >= 2000) {
+        lastReportedAt = now
+        window.havenApi.reportUserActivity()
       }
-    }, 3000)
+    }
+    const opts: AddEventListenerOptions = { passive: true, capture: true }
+    window.addEventListener('mousemove', markActive, opts)
+    window.addEventListener('keydown', markActive, opts)
+    window.addEventListener('mousedown', markActive, opts)
+    window.addEventListener('wheel', markActive, opts)
+    window.addEventListener('touchstart', markActive, opts)
 
     return () => {
-      window.removeEventListener('mousemove', markActive)
-      window.removeEventListener('keydown', markActive)
-      window.removeEventListener('mousedown', markActive)
-      window.clearInterval(timer)
+      window.removeEventListener('mousemove', markActive, opts)
+      window.removeEventListener('keydown', markActive, opts)
+      window.removeEventListener('mousedown', markActive, opts)
+      window.removeEventListener('wheel', markActive, opts)
+      window.removeEventListener('touchstart', markActive, opts)
     }
-  }, [snapshot.settings.appLockEnabled, snapshot.settings.appLockTimeout, isLocked])
+  }, [snapshot.settings.appLockEnabled, isLocked])
 
   const t = useMemo(() => getTranslations(snapshot.settings.languageMode), [snapshot.settings.languageMode])
 
@@ -561,17 +561,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const lockApp = useCallback(() => {
     if (snapshot.settings.appLockEnabled) {
-      setIsLocked(true)
+      void window.havenApi.lockAppNow()
     }
   }, [snapshot.settings.appLockEnabled])
 
   const unlockApp = useCallback(async (password: string) => {
-    const ok = await window.havenApi.verifyAppLockPassword(password)
-    if (ok) {
-      lastActivityRef.current = Date.now()
-      setIsLocked(false)
-    }
-    return ok
+    return window.havenApi.verifyAppLockPassword(password)
+  }, [])
+
+  const unlockAppWithWindows = useCallback(async () => {
+    return window.havenApi.unlockAppWithWindows()
   }, [])
 
   const openFloatingPreview = useCallback(
@@ -664,8 +663,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     promptDialog,
     resolveAppDialog,
     isLocked,
+    isAuthenticatingLock,
     lockApp,
     unlockApp,
+    unlockAppWithWindows,
     commandPaletteOpen,
     setCommandPaletteOpen,
     openFloatingPreview,
