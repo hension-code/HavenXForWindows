@@ -168,6 +168,8 @@ export const GlobalModalsAndToasts: React.FC = () => {
     isAuthenticatingLock,
     unlockApp,
     unlockAppWithWindows,
+    setSnapshot,
+    pushToast,
     commandPaletteOpen,
     setCommandPaletteOpen,
     toasts
@@ -179,6 +181,10 @@ export const GlobalModalsAndToasts: React.FC = () => {
   const [unlockError, setUnlockError] = useState(false)
   const [windowsUnlockFeedback, setWindowsUnlockFeedback] = useState<string | null>(null)
   const [fallbackPasswordMode, setFallbackPasswordMode] = useState(false)
+  const [resetPasswordMode, setResetPasswordMode] = useState(false)
+  const [resetNewPwd, setResetNewPwd] = useState('')
+  const [resetConfirmPwd, setResetConfirmPwd] = useState('')
+  const [resetFeedback, setResetFeedback] = useState<string | null>(null)
   const [paletteQuery, setPaletteQuery] = useState('')
   const [paletteIndex, setPaletteIndex] = useState(0)
 
@@ -294,6 +300,10 @@ export const GlobalModalsAndToasts: React.FC = () => {
       setUnlockError(false)
       setWindowsUnlockFeedback(null)
       setFallbackPasswordMode(false)
+      setResetPasswordMode(false)
+      setResetNewPwd('')
+      setResetConfirmPwd('')
+      setResetFeedback(null)
     }
   }, [isLocked])
 
@@ -323,6 +333,47 @@ export const GlobalModalsAndToasts: React.FC = () => {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [isLocked, isWindowsLockMode, isAuthenticatingLock])
+
+  const handleResetPasswordWithWindows = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (isAuthenticatingLock) return
+    const nextPwd = resetNewPwd.trim()
+    if (!nextPwd) return
+    if (nextPwd !== resetConfirmPwd.trim()) {
+      setResetFeedback(t.unlockResetMismatch)
+      return
+    }
+    setResetFeedback(null)
+    const { result, snapshot: nextSnap } =
+      await window.havenApi.resetAppLockPasswordWithWindows(nextPwd)
+    setSnapshot(nextSnap)
+    if (result.status === 'verified') {
+      pushToast(t.appLockResetSuccess)
+    } else if (result.status === 'canceled') {
+      setResetFeedback(t.appLockVerifyCanceled)
+    } else if (result.status === 'unavailable') {
+      setResetFeedback(t.appLockVerifyUnavailable)
+    } else {
+      setResetFeedback(t.appLockVerifyFailed)
+    }
+  }
+
+  const handleSwitchToWindowsFromReset = async (): Promise<void> => {
+    if (isAuthenticatingLock) return
+    setResetFeedback(null)
+    const { result, snapshot: nextSnap } =
+      await window.havenApi.resetAppLockPasswordWithWindows(null)
+    setSnapshot(nextSnap)
+    if (result.status === 'verified') {
+      pushToast(t.appLockSwitchedToWindowsSuccess)
+    } else if (result.status === 'canceled') {
+      setResetFeedback(t.appLockVerifyCanceled)
+    } else if (result.status === 'unavailable') {
+      setResetFeedback(t.appLockVerifyUnavailable)
+    } else {
+      setResetFeedback(t.appLockVerifyFailed)
+    }
+  }
 
   const handleUnlock = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -523,6 +574,93 @@ export const GlobalModalsAndToasts: React.FC = () => {
                 </button>
               )}
             </div>
+          ) : resetPasswordMode ? (
+            <form
+              className="lock-card"
+              onSubmit={(e) => void handleResetPasswordWithWindows(e)}
+            >
+              <div className="empty-icon">
+                <Fingerprint size={28} />
+              </div>
+              <h2 style={{ fontSize: 18, fontWeight: 600 }}>{t.unlockResetTitle}</h2>
+              <p
+                style={{
+                  color: 'var(--text-muted)',
+                  fontSize: 12.5,
+                  textAlign: 'center',
+                  lineHeight: 1.5
+                }}
+              >
+                {t.unlockResetDesc}
+              </p>
+              <input
+                className="input"
+                type="password"
+                required
+                autoFocus
+                disabled={isAuthenticatingLock}
+                placeholder={t.unlockResetNewPlaceholder}
+                value={resetNewPwd}
+                onChange={(e) => {
+                  setResetNewPwd(e.target.value)
+                  setResetFeedback(null)
+                }}
+              />
+              <input
+                className="input"
+                type="password"
+                required
+                disabled={isAuthenticatingLock}
+                placeholder={t.unlockResetConfirmPlaceholder}
+                value={resetConfirmPwd}
+                onChange={(e) => {
+                  setResetConfirmPwd(e.target.value)
+                  setResetFeedback(null)
+                }}
+              />
+              {resetFeedback && (
+                <div
+                  style={{
+                    color: 'var(--warning)',
+                    fontSize: 12,
+                    width: '100%',
+                    textAlign: 'center',
+                    lineHeight: 1.45
+                  }}
+                >
+                  {resetFeedback}
+                </div>
+              )}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ width: '100%' }}
+                disabled={isAuthenticatingLock}
+              >
+                <ShieldCheck size={16} />
+                <span>{isAuthenticatingLock ? t.appLockVerifying : t.unlockResetSubmit}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ width: '100%' }}
+                disabled={isAuthenticatingLock}
+                onClick={() => void handleSwitchToWindowsFromReset()}
+              >
+                {t.unlockResetSwitchWindows}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={isAuthenticatingLock}
+                onClick={() => {
+                  setResetPasswordMode(false)
+                  setResetFeedback(null)
+                }}
+              >
+                {t.unlockBackToPassword}
+              </button>
+            </form>
           ) : (
             <form className="lock-card" onSubmit={(e) => void handleUnlock(e)}>
               <div className="empty-icon">
@@ -548,13 +686,26 @@ export const GlobalModalsAndToasts: React.FC = () => {
               <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>
                 {t.unlockButton}
               </button>
-              {snapshot.settings.appLockMode === 'WINDOWS' && fallbackPasswordMode && (
+              {snapshot.settings.appLockMode === 'WINDOWS' && fallbackPasswordMode ? (
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
                   onClick={() => setFallbackPasswordMode(false)}
                 >
                   {t.unlockWindowsButton}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setResetPasswordMode(true)
+                    setResetNewPwd('')
+                    setResetConfirmPwd('')
+                    setResetFeedback(null)
+                  }}
+                >
+                  {t.unlockForgotPassword}
                 </button>
               )}
             </form>

@@ -245,6 +245,20 @@ describe('AppLockManager State Machine', () => {
     h.setSettings({ appLockEnabled: false })
     expect(h.manager.getState().enabled).toBe(false)
   })
+
+  it('unlocks via forceUnlockAfterVerified when recovering forgotten master password with Windows', async () => {
+    const h = createHarness({ appLockEnabled: true, appLockMode: 'PASSWORD' })
+    expect(h.manager.isLocked()).toBe(true)
+
+    h.authMock.mockResolvedValueOnce({ status: 'verified', method: 'credui' })
+    const res = await h.manager.verifyWindowsIdentity('HavenX', 'Reset password')
+    expect(res.status).toBe('verified')
+    // Still locked until caller commits reset & explicitly unlocks
+    expect(h.manager.isLocked()).toBe(true)
+
+    h.manager.forceUnlockAfterVerified()
+    expect(h.manager.isLocked()).toBe(false)
+  })
 })
 
 describe('Windows Auth Pure Helpers', () => {

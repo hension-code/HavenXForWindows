@@ -152,6 +152,13 @@ export class AppLockManager extends EventEmitter {
     return result
   }
 
+  forceUnlockAfterVerified(): void {
+    if (!this.locked) return
+    this.locked = false
+    this.lastActivityAt = this.now()
+    this.emitState()
+  }
+
   dispose(): void {
     this.stopTimer()
   }

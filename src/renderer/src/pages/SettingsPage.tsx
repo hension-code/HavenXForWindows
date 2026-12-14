@@ -141,13 +141,19 @@ export const SettingsPage: React.FC = () => {
     }
   }
 
-  const triggerWindowsDisable = async (): Promise<void> => {
+  const triggerWindowsDisable = async (useWindowsOverride = false): Promise<void> => {
     if (verifyingWindows) return
     setVerifyingWindows(true)
     try {
-      const { result, snapshot: nextSnap } = await window.havenApi.disableAppLock()
+      const { result, snapshot: nextSnap } = await window.havenApi.disableAppLock(
+        undefined,
+        useWindowsOverride
+      )
       setSnapshot(nextSnap)
       if (result.status === 'verified') {
+        setDisableLockModalOpen(false)
+        setDisableLockPwd('')
+        setDisableLockError(false)
         pushToast(t.appLockDisableSuccess)
       } else if (result.status === 'canceled') {
         pushToast(t.appLockVerifyCanceled, 'warning')
@@ -1022,6 +1028,18 @@ export const SettingsPage: React.FC = () => {
                   {t.unlockWrongPassword}
                 </div>
               )}
+              <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ paddingLeft: 0 }}
+                  disabled={verifyingWindows}
+                  onClick={() => void triggerWindowsDisable(true)}
+                >
+                  <Fingerprint size={13} />
+                  <span>{verifyingWindows ? t.appLockVerifying : t.appLockDisableUseWindows}</span>
+                </button>
+              </div>
             </div>
             <div className="modal-footer">
               <button

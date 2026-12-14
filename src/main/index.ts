@@ -487,7 +487,7 @@ function registerIpcHandlers(): void {
     }
     return { result, snapshot: store.getSnapshot() }
   })
-  ipcMain.handle('app-lock:disable', async (_e, password?: string) => {
+  ipcMain.handle('app-lock:disable', async (_e, password?: string, useWindows?: boolean) => {
     if (appLockManager.isLocked()) {
       return {
         result: { status: 'failed' as const, message: 'App is locked' },
@@ -502,7 +502,7 @@ function registerIpcHandlers(): void {
       }
     }
 
-    if (current.appLockMode === 'PASSWORD') {
+    if (current.appLockMode === 'PASSWORD' && !useWindows) {
       const ok = typeof password === 'string' && store.verifyAppLockPassword(password)
       if (!ok) {
         return {
@@ -531,6 +531,36 @@ function registerIpcHandlers(): void {
     }
     return { result, snapshot: store.getSnapshot() }
   })
+  ipcMain.handle(
+    'app-lock:reset-password-with-windows',
+    async (_e, newPassword: string | null) => {
+      const trimmed = typeof newPassword === 'string' ? newPassword.trim() : ''
+      if (newPassword !== null && !trimmed) {
+        return {
+          result: { status: 'failed' as const, message: 'New password cannot be empty' },
+          snapshot: store.getSnapshot()
+        }
+      }
+      const current = store.getSettings()
+      const t = getTranslations(current.languageMode, app.getLocale())
+      const result = await appLockManager.verifyWindowsIdentity('HavenX', t.appLockVerifyResetPrompt)
+      recoverWindowFocus()
+      if (result.status === 'verified') {
+        if (newPassword === null) {
+          store.updateSettings({ appLockEnabled: true, appLockMode: 'WINDOWS' })
+        } else {
+          store.setAppLockPassword(trimmed)
+        }
+        appLockManager.forceUnlockAfterVerified()
+        appLockManager.syncSettings()
+        rebuildTrayMenu()
+        const snap = store.getSnapshot()
+        sendToRenderer('store:updated', snap)
+        return { result, snapshot: snap }
+      }
+      return { result, snapshot: store.getSnapshot() }
+    }
+  )
   ipcMain.handle('store:clear-transfer-history', () => {
     store.clearTransferHistory()
     return store.getSnapshot()
