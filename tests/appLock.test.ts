@@ -226,6 +226,25 @@ describe('AppLockManager State Machine', () => {
     expect(res.status).toBe('canceled')
     expect(h.manager.isLocked()).toBe(true)
   })
+
+  it('supports Windows identity verification while unlocked (for enabling/disabling auto-lock)', async () => {
+    const h = createHarness({ appLockEnabled: false, appLockMode: 'WINDOWS' })
+    h.setSettings({ appLockEnabled: true })
+    expect(h.manager.isLocked()).toBe(false)
+
+    // Canceled verification does not disable auto-lock
+    h.authMock.mockResolvedValueOnce({ status: 'canceled', method: 'windows_hello' })
+    const canceled = await h.manager.verifyWindowsIdentity('HavenX', 'Disable')
+    expect(canceled.status).toBe('canceled')
+    expect(h.manager.getState().enabled).toBe(true)
+
+    // Verified allows disabling
+    h.authMock.mockResolvedValueOnce({ status: 'verified', method: 'windows_hello' })
+    const verified = await h.manager.verifyWindowsIdentity('HavenX', 'Disable')
+    expect(verified.status).toBe('verified')
+    h.setSettings({ appLockEnabled: false })
+    expect(h.manager.getState().enabled).toBe(false)
+  })
 })
 
 describe('Windows Auth Pure Helpers', () => {

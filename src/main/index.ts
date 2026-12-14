@@ -426,6 +426,9 @@ function registerIpcHandlers(): void {
     ) {
       throw new Error('Cannot modify lock settings while HavenX is locked')
     }
+    if (store.getSettings().appLockEnabled && patch.appLockEnabled === false) {
+      throw new Error('Verification required to disable auto-lock')
+    }
     store.updateSettings(patch)
     appLockManager.syncSettings()
     rebuildTrayMenu()
@@ -438,6 +441,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('store:set-app-lock', (_e, password: string | null) => {
     if (appLockManager.isLocked()) {
       throw new Error('Cannot modify lock password while HavenX is locked')
+    }
+    if (!password && store.getSettings().appLockEnabled) {
+      throw new Error('Verification required to disable auto-lock')
     }
     store.setAppLockPassword(password)
     appLockManager.syncSettings()
@@ -473,6 +479,50 @@ function registerIpcHandlers(): void {
     recoverWindowFocus()
     if (result.status === 'verified') {
       store.updateSettings({ appLockEnabled: true, appLockMode: 'WINDOWS' })
+      appLockManager.syncSettings()
+      rebuildTrayMenu()
+      const snap = store.getSnapshot()
+      sendToRenderer('store:updated', snap)
+      return { result, snapshot: snap }
+    }
+    return { result, snapshot: store.getSnapshot() }
+  })
+  ipcMain.handle('app-lock:disable', async (_e, password?: string) => {
+    if (appLockManager.isLocked()) {
+      return {
+        result: { status: 'failed' as const, message: 'App is locked' },
+        snapshot: store.getSnapshot()
+      }
+    }
+    const current = store.getSettings()
+    if (!current.appLockEnabled) {
+      return {
+        result: { status: 'verified' as const },
+        snapshot: store.getSnapshot()
+      }
+    }
+
+    if (current.appLockMode === 'PASSWORD') {
+      const ok = typeof password === 'string' && store.verifyAppLockPassword(password)
+      if (!ok) {
+        return {
+          result: { status: 'failed' as const, message: 'Incorrect password' },
+          snapshot: store.getSnapshot()
+        }
+      }
+      store.updateSettings({ appLockEnabled: false })
+      appLockManager.syncSettings()
+      rebuildTrayMenu()
+      const snap = store.getSnapshot()
+      sendToRenderer('store:updated', snap)
+      return { result: { status: 'verified' as const }, snapshot: snap }
+    }
+
+    const t = getTranslations(current.languageMode, app.getLocale())
+    const result = await appLockManager.verifyWindowsIdentity('HavenX', t.appLockVerifyDisablePrompt)
+    recoverWindowFocus()
+    if (result.status === 'verified') {
+      store.updateSettings({ appLockEnabled: false })
       appLockManager.syncSettings()
       rebuildTrayMenu()
       const snap = store.getSnapshot()

@@ -58,6 +58,7 @@ export interface HavenApi {
   reportUserActivity: () => void
   unlockAppWithWindows: () => Promise<WindowsAuthResult>
   enableWindowsAppLock: () => Promise<{ result: WindowsAuthResult; snapshot: HavenStoreSnapshot }>
+  disableAppLock: (password?: string) => Promise<{ result: WindowsAuthResult; snapshot: HavenStoreSnapshot }>
   onAppLockStateChange: (cb: (state: AppLockState) => void) => () => void
   clearTransferHistory: () => Promise<HavenStoreSnapshot>
   onStoreUpdated: (cb: (snapshot: HavenStoreSnapshot) => void) => () => void
@@ -251,6 +252,7 @@ const api: HavenApi = {
   reportUserActivity: () => ipcRenderer.send('app-lock:activity'),
   unlockAppWithWindows: () => ipcRenderer.invoke('app-lock:unlock-windows'),
   enableWindowsAppLock: () => ipcRenderer.invoke('app-lock:enable-windows'),
+  disableAppLock: (password) => ipcRenderer.invoke('app-lock:disable', password),
   onAppLockStateChange: (cb) => subscribe('app-lock:state-changed', cb),
   clearTransferHistory: () => ipcRenderer.invoke('store:clear-transfer-history'),
   onStoreUpdated: (cb) => subscribe('store:updated', cb),

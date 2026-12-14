@@ -59,6 +59,9 @@ export const SettingsPage: React.FC = () => {
   // App lock state
   const [lockModalOpen, setLockModalOpen] = useState(false)
   const [newLockPwd, setNewLockPwd] = useState('')
+  const [disableLockModalOpen, setDisableLockModalOpen] = useState(false)
+  const [disableLockPwd, setDisableLockPwd] = useState('')
+  const [disableLockError, setDisableLockError] = useState(false)
   const [verifyingWindows, setVerifyingWindows] = useState(false)
 
   const s = snapshot.settings
@@ -138,9 +141,52 @@ export const SettingsPage: React.FC = () => {
     }
   }
 
+  const triggerWindowsDisable = async (): Promise<void> => {
+    if (verifyingWindows) return
+    setVerifyingWindows(true)
+    try {
+      const { result, snapshot: nextSnap } = await window.havenApi.disableAppLock()
+      setSnapshot(nextSnap)
+      if (result.status === 'verified') {
+        pushToast(t.appLockDisableSuccess)
+      } else if (result.status === 'canceled') {
+        pushToast(t.appLockVerifyCanceled, 'warning')
+      } else if (result.status === 'unavailable') {
+        pushToast(t.appLockVerifyUnavailable, 'error')
+      } else {
+        pushToast(t.appLockVerifyFailed, 'error')
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setVerifyingWindows(false)
+    }
+  }
+
+  const handleDisableLockByPassword = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!disableLockPwd) return
+    const { result, snapshot: nextSnap } = await window.havenApi.disableAppLock(disableLockPwd)
+    setSnapshot(nextSnap)
+    if (result.status === 'verified') {
+      setDisableLockPwd('')
+      setDisableLockError(false)
+      setDisableLockModalOpen(false)
+      pushToast(t.appLockDisableSuccess)
+    } else {
+      setDisableLockError(true)
+    }
+  }
+
   const handleToggleAutoLock = async (enabled: boolean): Promise<void> => {
     if (!enabled) {
-      await updateSettings({ appLockEnabled: false })
+      if (lockMode === 'WINDOWS') {
+        await triggerWindowsDisable()
+      } else {
+        setDisableLockPwd('')
+        setDisableLockError(false)
+        setDisableLockModalOpen(true)
+      }
       return
     }
     if (lockMode === 'WINDOWS') {
@@ -938,6 +984,59 @@ export const SettingsPage: React.FC = () => {
               </button>
               <button type="submit" className="btn btn-primary" disabled={backupBusy}>
                 {backupBusy ? t.loading : t.confirm}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Disable Lock Password Verification Modal */}
+      {disableLockModalOpen && (
+        <div className="modal-backdrop">
+          <form
+            className="modal"
+            style={{ maxWidth: 400 }}
+            onSubmit={(e) => void handleDisableLockByPassword(e)}
+          >
+            <div className="modal-header">
+              <span className="modal-title">{t.appLockDisablePasswordTitle}</span>
+            </div>
+            <div className="modal-body">
+              <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                {t.appLockDisablePasswordDesc}
+              </p>
+              <input
+                className="input"
+                type="password"
+                required
+                autoFocus
+                placeholder={t.unlockPlaceholder}
+                value={disableLockPwd}
+                onChange={(e) => {
+                  setDisableLockPwd(e.target.value)
+                  setDisableLockError(false)
+                }}
+              />
+              {disableLockError && (
+                <div style={{ color: 'var(--error)', fontSize: 12 }}>
+                  {t.unlockWrongPassword}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setDisableLockModalOpen(false)
+                  setDisableLockPwd('')
+                  setDisableLockError(false)
+                }}
+              >
+                {t.cancel}
+              </button>
+              <button type="submit" className="btn btn-primary">
+                {t.confirm}
               </button>
             </div>
           </form>
