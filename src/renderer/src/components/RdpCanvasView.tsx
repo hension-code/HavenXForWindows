@@ -257,7 +257,7 @@ export const RdpCanvasView: React.FC<{
   session: RdpSessionInfo
   visible: boolean
 }> = ({ session, visible }) => {
-  const { snapshot, t, pushToast, promptDialog } = useApp()
+  const { snapshot, t, pushToast, promptDialog, isLocked, appDialog, commandPaletteOpen } = useApp()
   const rdpAutoSyncMaxMBRef = useRef(normalizeRdpAutoSyncMaxMB(snapshot.settings.rdpAutoSyncMaxMB))
   rdpAutoSyncMaxMBRef.current = normalizeRdpAutoSyncMaxMB(snapshot.settings.rdpAutoSyncMaxMB)
   const viewportRef = useRef<HTMLDivElement | null>(null)
@@ -441,12 +441,15 @@ export const RdpCanvasView: React.FC<{
     })
   }, [applyLocalClipboardSnapshot, connState, visible])
 
-  // 根据当前视图可见性、连接状态和弹窗状态同步 Windows 独占键盘钩子
+  // 根据当前视图可见性、连接状态、锁屏和弹窗状态同步 Windows 独占键盘钩子
   const shouldGrabNow =
     keyboardGrabSupported &&
     keyboardGrab &&
     visible &&
     connState === 'connected' &&
+    !isLocked &&
+    !appDialog &&
+    !commandPaletteOpen &&
     !promptingCreds &&
     !shortcutsMenuOpen
 

@@ -79,14 +79,23 @@ export class VncBridgeManager extends EventEmitter {
     })
   }
 
+  private emitSessionState(managed: ManagedVncSession): void {
+    if (this.sessions.get(managed.info.sessionId) !== managed) return
+    this.emit('vnc-state', { ...managed.info })
+  }
+
   private attachBridge(managed: ManagedVncSession, ws: WebSocket): void {
     managed.activeWs.add(ws)
     const tcp = net.connect(managed.targetPort, managed.targetHost)
     managed.activeSockets.add(tcp)
 
     tcp.on('connect', () => {
+      if (this.sessions.get(managed.info.sessionId) !== managed) {
+        tcp.destroy()
+        return
+      }
       managed.info.status = 'connected'
-      this.emit('vnc-state', { ...managed.info })
+      this.emitSessionState(managed)
     })
 
     tcp.on('data', (chunk) => {
@@ -96,10 +105,14 @@ export class VncBridgeManager extends EventEmitter {
     })
 
     tcp.on('error', (err) => {
-      managed.info.status = 'error'
-      managed.info.error = err.message
-      this.emit('vnc-state', { ...managed.info })
-      ws.close(1011, err.message.slice(0, 100))
+      if (this.sessions.get(managed.info.sessionId) === managed) {
+        managed.info.status = 'error'
+        managed.info.error = err.message
+        this.emitSessionState(managed)
+      }
+      if (ws.readyState === ws.OPEN) {
+        ws.close(1011, err.message.slice(0, 100))
+      }
     })
 
     tcp.on('close', () => {
@@ -187,14 +200,17 @@ export class VncBridgeManager extends EventEmitter {
     this.sessions.set(sessionId, managed)
     this.tokenToSession.set(token, sessionId)
     this.store.touchProfileLastConnected(profile.id)
-    this.emit('vnc-state', { ...info })
+    this.emitSessionState(managed)
 
     return { ...info }
   }
 
   closeVncSession(sessionId: string): void {
     const managed = this.sessions.get(sessionId)
-    if (!managed) return
+    if (!managed) {
+      this.emit('vnc-closed', { sessionId })
+      return
+    }
     this.sessions.delete(sessionId)
     this.tokenToSession.delete(managed.token)
 

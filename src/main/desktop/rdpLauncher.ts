@@ -101,14 +101,21 @@ function wsRawDataToBuffer(data: unknown): Buffer {
   return Buffer.from(String(data))
 }
 
-function connectTcpWithTimeout(host: string, port: number, timeoutMs: number): Promise<Socket> {
+function connectTcpWithTimeout(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  onSocketCreated?: (socket: Socket) => void
+): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host, port })
+    onSocketCreated?.(socket)
     let settled = false
 
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
+      cleanup()
       socket.destroy()
       const err = new Error(`TCP connection to ${host}:${port} timed out`) as NodeJS.ErrnoException
       err.code = 'ETIMEDOUT'
@@ -119,6 +126,7 @@ function connectTcpWithTimeout(host: string, port: number, timeoutMs: number): P
       clearTimeout(timer)
       socket.removeListener('connect', onConnect)
       socket.removeListener('error', onError)
+      socket.removeListener('close', onClose)
     }
 
     const onConnect = (): void => {
@@ -137,8 +145,16 @@ function connectTcpWithTimeout(host: string, port: number, timeoutMs: number): P
       reject(err)
     }
 
+    const onClose = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error(`TCP connection to ${host}:${port} aborted`))
+    }
+
     socket.once('connect', onConnect)
     socket.once('error', onError)
+    socket.once('close', onClose)
   })
 }
 
@@ -430,11 +446,16 @@ export class RdpLauncherManager extends EventEmitter {
     })
   }
 
+  private emitSessionState(managed: ManagedRdpSession): void {
+    if (this.sessions.get(managed.info.sessionId) !== managed) return
+    this.emit('rdp-state', { ...managed.info })
+  }
+
   private attachBridge(managed: ManagedRdpSession, ws: WebSocket): void {
     managed.activeWs.add(ws)
     managed.info.status = 'connecting'
     managed.info.error = undefined
-    this.emit('rdp-state', { ...managed.info })
+    this.emitSessionState(managed)
 
     let upstream: Socket | TLSSocket | null = null
     let handshakeDone = false
@@ -450,10 +471,11 @@ export class RdpLauncherManager extends EventEmitter {
       },
       errMessage?: string
     ): void => {
-      if (errMessage) {
+      const sessionAlive = this.sessions.get(managed.info.sessionId) === managed
+      if (errMessage && sessionAlive && !closed) {
         managed.info.status = 'error'
         managed.info.error = errMessage
-        this.emit('rdp-state', { ...managed.info })
+        this.emitSessionState(managed)
       }
       if (ws.readyState === ws.OPEN) {
         try {
@@ -481,10 +503,10 @@ export class RdpLauncherManager extends EventEmitter {
 
     ws.on('close', () => {
       cleanupConn()
-      if (this.sessions.has(managed.info.sessionId) && managed.activeWs.size === 0) {
+      if (this.sessions.get(managed.info.sessionId) === managed && managed.activeWs.size === 0) {
         if (managed.info.status === 'connected') {
           managed.info.status = 'disconnected'
-          this.emit('rdp-state', { ...managed.info })
+          this.emitSessionState(managed)
         }
       }
     })
@@ -526,16 +548,21 @@ export class RdpLauncherManager extends EventEmitter {
             const tcp = await connectTcpWithTimeout(
               managed.info.localHost,
               managed.info.localPort,
-              CONNECT_TIMEOUT_MS
+              CONNECT_TIMEOUT_MS,
+              (sock) => {
+                upstream = sock
+                managed.activeSockets.add(sock)
+                if (closed || this.sessions.get(managed.info.sessionId) !== managed) {
+                  sock.destroy()
+                }
+              }
             )
 
-            if (closed || ws.readyState !== ws.OPEN) {
+            if (closed || ws.readyState !== ws.OPEN || this.sessions.get(managed.info.sessionId) !== managed) {
+              managed.activeSockets.delete(tcp)
               tcp.destroy()
               throw new Error('Client closed before upstream handshake completed')
             }
-
-            upstream = tcp
-            managed.activeSockets.add(tcp)
 
             // 若存在 legacy PCB，先发送 PCB 再发送 X.224 Connection Request
             if (req.preconnectionBlob) {
@@ -683,7 +710,7 @@ export class RdpLauncherManager extends EventEmitter {
           const { transport, x224Resp, trailingBytes, serverAddr, serverCertChain, needsTls } =
             handshakeResult
 
-          if (closed || ws.readyState !== ws.OPEN) {
+          if (closed || ws.readyState !== ws.OPEN || this.sessions.get(managed.info.sessionId) !== managed) {
             transport.destroy()
             return
           }
@@ -698,7 +725,7 @@ export class RdpLauncherManager extends EventEmitter {
 
           managed.info.status = 'connected'
           managed.info.error = undefined
-          this.emit('rdp-state', { ...managed.info })
+          this.emitSessionState(managed)
 
           // 若非 TLS 且 X.224 响应之后有粘包字节，立即透传
           if (!needsTls && trailingBytes.length > 0 && ws.readyState === ws.OPEN) {
@@ -713,9 +740,11 @@ export class RdpLauncherManager extends EventEmitter {
           })
 
           transport.on('error', (err) => {
-            managed.info.status = 'error'
-            managed.info.error = err.message
-            this.emit('rdp-state', { ...managed.info })
+            if (!closed && this.sessions.get(managed.info.sessionId) === managed) {
+              managed.info.status = 'error'
+              managed.info.error = err.message
+              this.emitSessionState(managed)
+            }
             if (ws.readyState === ws.OPEN) {
               ws.close(1011, err.message.slice(0, 100))
             }
@@ -787,7 +816,7 @@ export class RdpLauncherManager extends EventEmitter {
       this.emit('store-updated')
     }
 
-    this.emit('rdp-state', { ...managed.info })
+    this.emitSessionState(managed)
   }
 
   async launchRdpSession(profileId: string): Promise<RdpSessionInfo> {
@@ -891,7 +920,7 @@ export class RdpLauncherManager extends EventEmitter {
     this.sessions.set(sessionId, managed)
     this.tokenToSession.set(token, sessionId)
     this.store.touchProfileLastConnected(profile.id)
-    this.emit('rdp-state', { ...info })
+    this.emitSessionState(managed)
 
     return { ...info }
   }
@@ -955,7 +984,11 @@ export class RdpLauncherManager extends EventEmitter {
 
   closeRdpSession(sessionId: string): void {
     const managed = this.sessions.get(sessionId)
-    if (!managed) return
+    if (!managed) {
+      // 主进程已无记录时仍广播关闭事件，确保前端不会残留无法关闭的页签
+      this.emit('rdp-closed', { sessionId })
+      return
+    }
     this.sessions.delete(sessionId)
     this.tokenToSession.delete(managed.token)
 

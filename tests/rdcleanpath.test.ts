@@ -304,6 +304,83 @@ describe('RdpLauncherManager local RDCleanPath WebSocket bridge', () => {
     })
     expect(store.getProfile('rdp-root-check')?.rdpDomain).toBe('')
   })
+
+  it('never re-emits rdp-state after session is closed mid-handshake and emits rdp-closed even for unknown ids', async () => {
+    // Mock upstream server that accepts TCP but stalls X.224 response until client aborts
+    const acceptedSockets: net.Socket[] = []
+    const mockServer = net.createServer((sock) => {
+      acceptedSockets.push(sock)
+      sock.resume()
+    })
+    servers.push(mockServer)
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()))
+    const serverPort = (mockServer.address() as net.AddressInfo).port
+
+    const dir = mkdtempSync(join(tmpdir(), 'havenx-rdp-close-'))
+    tempDirs.push(dir)
+    const store = new HavenStore(join(dir, 'store.json'), noopCipher)
+    store.saveProfile({
+      id: 'rdp-close-race',
+      label: 'Stalled VM',
+      host: '127.0.0.1',
+      port: 22,
+      username: '',
+      authType: 'PASSWORD',
+      colorTag: 0,
+      sortOrder: 0,
+      connectionType: 'RDP',
+      vncSshForward: false,
+      rdpPort: serverPort,
+      rdpUsername: 'admin',
+      rdpDomain: '',
+      rdpPassword: 'secret',
+      rdpSshForward: false
+    })
+
+    const sshManager = new SshManager(store)
+    const rdpManager = new RdpLauncherManager(store, sshManager)
+    managers.push(rdpManager)
+
+    const session = await rdpManager.launchRdpSession('rdp-close-race')
+    const ws = new WebSocket(session.wsUrl)
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve())
+      ws.once('error', reject)
+    })
+
+    // 发送 RDCleanPath 首帧进入 X.224 等待
+    ws.send(
+      encodeRDCleanPathPdu({
+        version: RDCLEANPATH_VERSION_1,
+        destination: session.destination,
+        proxyAuth: session.authToken,
+        x224ConnectionPdu: Buffer.from([0x03, 0x00, 0x00, 0x0b, 0x06, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00])
+      })
+    )
+
+    // 等待服务端完成 TCP 连接并进入 readTpktFrame
+    await new Promise((r) => setTimeout(r, 80))
+
+    const statesAfterClose: unknown[] = []
+    const closedIds: string[] = []
+    rdpManager.on('rdp-state', (info) => statesAfterClose.push(info))
+    rdpManager.on('rdp-closed', ({ sessionId }) => closedIds.push(sessionId))
+
+    // 在握手中途关闭页签
+    rdpManager.closeRdpSession(session.sessionId)
+    await new Promise((r) => setTimeout(r, 120))
+
+    expect(closedIds).toContain(session.sessionId)
+    expect(statesAfterClose).toHaveLength(0)
+
+    // 对已经不存在的 sessionId 再次调用关闭，仍应发出 rdp-closed 兜底清理前端残留页签
+    rdpManager.closeRdpSession('stale-session-id')
+    expect(closedIds).toContain('stale-session-id')
+
+    ws.terminate()
+    for (const s of acceptedSockets) s.destroy()
+  })
 })
 
 describe('RDP username/domain parsing, TLS fallback profiles & keyboard VK mapping', () => {

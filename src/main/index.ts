@@ -118,6 +118,21 @@ function resolveWindowIcon(): string | Electron.NativeImage | undefined {
   return resolveAppIcon()
 }
 
+function syncKeyboardHookWindowActive(): void {
+  const active = Boolean(
+    mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.isMinimized() &&
+      mainWindow.isFocused() &&
+      !appLockManager?.isLocked()
+  )
+  if (active && mainWindow && !mainWindow.isDestroyed()) {
+    rdpKeyboardHook?.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
+  }
+  rdpKeyboardHook?.setWindowActive(active)
+}
+
 function showAndFocusWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow()
@@ -289,6 +304,7 @@ function createWindow(): void {
       rdpClipboardBridge?.setOwnerWindowHandle(hwndBuf)
     }
     mainWindow?.show()
+    syncKeyboardHookWindowActive()
   })
 
   mainWindow.on('maximize', () => sendToRenderer('window:maximized-changed', true))
@@ -301,10 +317,30 @@ function createWindow(): void {
       rdpClipboardBridge?.pollClipboardNow(false)
       mainWindow.webContents.focus()
     }
+    syncKeyboardHookWindowActive()
   })
   mainWindow.on('blur', () => {
+    rdpKeyboardHook?.setWindowActive(false)
     if (rdpKeyboardHook?.isGrabEnabled()) {
       sendToRenderer('rdp:keyboard-grab-release', undefined)
+    }
+  })
+  mainWindow.on('minimize', () => {
+    rdpKeyboardHook?.setWindowActive(false)
+  })
+  mainWindow.on('hide', () => {
+    rdpKeyboardHook?.setWindowActive(false)
+  })
+  mainWindow.on('restore', () => {
+    syncKeyboardHookWindowActive()
+  })
+  mainWindow.on('show', () => {
+    syncKeyboardHookWindowActive()
+  })
+
+  mainWindow.webContents.on('before-input-event', (_ev, input) => {
+    if (input.type === 'keyDown' && !input.isComposing) {
+      rdpKeyboardHook?.notifyRendererKeyInput()
     }
   })
 
@@ -835,11 +871,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle('rdp:list', () => rdpManager.getSessions())
   ipcMain.handle('rdp:set-keyboard-grab', (_e, enable: boolean) => {
     if (enable && appLockManager?.isLocked()) {
+      rdpKeyboardHook.setWindowActive(false)
       return false
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      rdpKeyboardHook.setTargetWindowHandle(mainWindow.getNativeWindowHandle())
-    }
+    syncKeyboardHookWindowActive()
     return rdpKeyboardHook.setGrabEnabled(Boolean(enable))
   })
   ipcMain.handle('rdp:keyboard-grab-supported', () => rdpKeyboardHook.isSupported())
@@ -1082,18 +1117,21 @@ function wireDomainEvents(): void {
   appLockManager.on('state-changed', (state: AppLockState) => {
     sendToRenderer('app-lock:state-changed', state)
     if (state.locked) {
+      rdpKeyboardHook?.setWindowActive(false)
       if (rdpKeyboardHook?.isGrabEnabled()) {
-        rdpKeyboardHook.setGrabEnabled(false)
         sendToRenderer('rdp:keyboard-grab-release', undefined)
       }
       if (previewWindow && !previewWindow.isDestroyed() && previewWindow.isVisible()) {
         previewHiddenByLock = true
         previewWindow.hide()
       }
-    } else if (previewHiddenByLock) {
-      previewHiddenByLock = false
-      if (previewWindow && !previewWindow.isDestroyed()) {
-        previewWindow.show()
+    } else {
+      syncKeyboardHookWindowActive()
+      if (previewHiddenByLock) {
+        previewHiddenByLock = false
+        if (previewWindow && !previewWindow.isDestroyed()) {
+          previewWindow.show()
+        }
       }
     }
   })
@@ -1142,10 +1180,25 @@ if (!gotSingleInstanceLock) {
     wireDomainEvents()
     appLockManager.startTimer()
     powerMonitor.on('lock-screen', () => {
+      rdpKeyboardHook?.setWindowActive(false)
       appLockManager.handleSystemLockOrSuspend()
     })
     powerMonitor.on('suspend', () => {
+      rdpKeyboardHook?.setWindowActive(false)
       appLockManager.handleSystemLockOrSuspend()
+    })
+    powerMonitor.on('unlock-screen', () => {
+      // 等待系统从安全桌面切回后再刷新挂载状态，避免 SetWindowsHookExW 瞬时失败
+      setTimeout(() => {
+        syncKeyboardHookWindowActive()
+        rdpKeyboardHook?.reinstallHook(true)
+      }, 250)
+    })
+    powerMonitor.on('resume', () => {
+      setTimeout(() => {
+        syncKeyboardHookWindowActive()
+        rdpKeyboardHook?.reinstallHook(true)
+      }, 250)
     })
     createTray()
     createWindow()

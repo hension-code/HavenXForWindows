@@ -14,7 +14,7 @@ interface WorkerKeyMsg {
 }
 
 interface WorkerControlMsg {
-  kind: 'ready' | 'escape' | 'release' | 'error'
+  kind: 'ready' | 'escape' | 'release' | 'hook-error' | 'error'
   threadId?: number
   message?: string
 }
@@ -31,13 +31,17 @@ const { parentPort, workerData } = require('worker_threads');
 const koffi = require(workerData.koffiPath);
 
 const activeView = new Int32Array(workerData.sharedBuf, 0, 1);
+const hookSeqView = new Int32Array(workerData.sharedBuf, 4, 1);
 const hwndView = new BigUint64Array(workerData.sharedBuf, 8, 1);
+const installedView = new Int32Array(workerData.sharedBuf, 16, 1);
 
 const WH_KEYBOARD_LL = 13;
 const WM_KEYDOWN = 0x0100;
 const WM_KEYUP = 0x0101;
 const WM_SYSKEYDOWN = 0x0104;
 const WM_SYSKEYUP = 0x0105;
+const WM_APP_INSTALL_HOOK = 0x8001;
+const WM_APP_UNINSTALL_HOOK = 0x8002;
 const LLKHF_EXTENDED = 0x01;
 const LLKHF_INJECTED = 0x10;
 
@@ -145,6 +149,9 @@ function updateModState(vk, isDown) {
 }
 
 const hookCb = koffi.register((nCode, wParam, lParam) => {
+  // 每次系统调用低级键盘钩子时原子自增，用于主进程检测钩子是否被 Windows 静默摘除
+  Atomics.add(hookSeqView, 0, 1);
+
   if (nCode < 0) {
     return CallNextHookEx(0, nCode, wParam, lParam);
   }
@@ -245,39 +252,105 @@ const hookCb = koffi.register((nCode, wParam, lParam) => {
 }, koffi.pointer(LowLevelKeyboardProc));
 
 const hMod = GetModuleHandleW(null);
-const hhook = SetWindowsHookExW(WH_KEYBOARD_LL, hookCb, hMod, 0);
-if (!hhook) {
-  koffi.unregister(hookCb);
-  parentPort.postMessage({ kind: 'error', message: 'SetWindowsHookExW(WH_KEYBOARD_LL) failed' });
-  process.exit(1);
+let hhook = 0;
+
+function uninstallHook() {
+  if (hhook) {
+    try {
+      UnhookWindowsHookEx(hhook);
+    } catch {
+      // ignore
+    }
+    hhook = 0;
+  }
+  Atomics.store(installedView, 0, 0);
+}
+
+function installHook() {
+  uninstallHook();
+  const next = SetWindowsHookExW(WH_KEYBOARD_LL, hookCb, hMod, 0);
+  if (!next) {
+    Atomics.store(installedView, 0, 0);
+    parentPort.postMessage({ kind: 'hook-error', message: 'SetWindowsHookExW(WH_KEYBOARD_LL) failed' });
+    return false;
+  }
+  hhook = next;
+  Atomics.store(installedView, 0, 1);
+  return true;
 }
 
 const msgOut = {};
-// 强制初始化线程消息队列，确保主线程 PostThreadMessageW(WM_QUIT) 立即生效
+// 强制初始化线程消息队列，确保主线程 PostThreadMessageW 立即生效
 PeekMessageW(msgOut, 0, 0, 0, 0);
+
+if (Atomics.load(activeView, 0) === 1) {
+  installHook();
+}
 
 const threadId = GetCurrentThreadId();
 parentPort.postMessage({ kind: 'ready', threadId });
 
 while (GetMessageW(msgOut, 0, 0, 0) > 0) {
-  // 维持低级钩子所需的 Win32 消息泵
+  if (msgOut.message === WM_APP_INSTALL_HOOK) {
+    if (Atomics.load(activeView, 0) === 1) {
+      resetModifiers(false);
+      installHook();
+    } else {
+      uninstallHook();
+      resetModifiers(false);
+    }
+  } else if (msgOut.message === WM_APP_UNINSTALL_HOOK) {
+    uninstallHook();
+    resetModifiers(false);
+  }
 }
 
-UnhookWindowsHookEx(hhook);
+uninstallHook();
 koffi.unregister(hookCb);
 `;
 
+const WM_QUIT = 0x0012
+export const WM_APP_INSTALL_HOOK = 0x8001
+export const WM_APP_UNINSTALL_HOOK = 0x8002
+const REINSTALL_COOLDOWN_MS = 1500
+const INSTALL_GRACE_MS = 400
+
+export interface KeyboardHookBackend {
+  isPlatformSupported: () => boolean
+  ensureWorker: () => boolean
+  getWorkerThreadId: () => number
+  postThreadMessage: (threadId: number, msg: number) => void
+  disposeWorker: () => void
+}
+
 export class RdpKeyboardHookManager extends EventEmitter {
-  private readonly sharedBuf = new SharedArrayBuffer(16)
+  private readonly sharedBuf = new SharedArrayBuffer(24)
   private readonly activeView = new Int32Array(this.sharedBuf, 0, 1)
+  private readonly hookSeqView = new Int32Array(this.sharedBuf, 4, 1)
   private readonly hwndView = new BigUint64Array(this.sharedBuf, 8, 1)
+  private readonly installedView = new Int32Array(this.sharedBuf, 16, 1)
   private worker: Worker | null = null
   private workerThreadId = 0
-  private enabled = false
-  private available = process.platform === 'win32'
+  private grabRequested = false
+  private windowActive = true
+  private available: boolean
   private postThreadMessageFn: ((tid: number, msg: number, w: number, l: number) => number) | null = null
+  private lastObservedHookSeq = 0
+  private lastInstallSentAt = 0
+  private readonly customBackend?: KeyboardHookBackend
+  private readonly now: () => number
+
+  constructor(options?: { backend?: KeyboardHookBackend; now?: () => number }) {
+    super()
+    this.customBackend = options?.backend
+    this.now = options?.now ?? (() => Date.now())
+    this.available = options?.backend
+      ? options.backend.isPlatformSupported()
+      : process.platform === 'win32'
+  }
 
   private ensurePostThreadMessage(): void {
+    if (this.customBackend) return
     if (this.postThreadMessageFn || process.platform !== 'win32') return
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -291,11 +364,33 @@ export class RdpKeyboardHookManager extends EventEmitter {
     }
   }
 
-  private ensureWorker(): void {
-    if (this.worker || !this.available || process.platform !== 'win32') return
+  private postControlMessage(msg: number): boolean {
+    if (this.customBackend) {
+      const tid = this.customBackend.getWorkerThreadId()
+      if (tid <= 0) return false
+      this.customBackend.postThreadMessage(tid, msg)
+      return true
+    }
+    if (this.workerThreadId <= 0 || !this.postThreadMessageFn) return false
+    try {
+      this.postThreadMessageFn(this.workerThreadId, msg, 0, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private ensureWorker(): boolean {
+    if (!this.available) return false
+    if (this.customBackend) {
+      return this.customBackend.ensureWorker()
+    }
+    if (this.worker) return true
+    if (process.platform !== 'win32') return false
 
     try {
       this.ensurePostThreadMessage()
+      if (!this.available) return false
       const koffiPath = require.resolve('koffi')
       const worker = new Worker(KEYBOARD_HOOK_WORKER_SOURCE, {
         eval: true,
@@ -308,11 +403,13 @@ export class RdpKeyboardHookManager extends EventEmitter {
       worker.on('message', (msg: WorkerOutMsg) => {
         if (msg.kind === 'ready' && typeof msg.threadId === 'number') {
           this.workerThreadId = msg.threadId
+          // 同步启动期间可能发生的状态变化
+          this.syncHookState(false)
           return
         }
         if (msg.kind === 'escape') {
-          this.enabled = false
-          Atomics.store(this.activeView, 0, 0)
+          this.grabRequested = false
+          this.syncHookState(false)
           this.emit('escape')
           return
         }
@@ -320,10 +417,15 @@ export class RdpKeyboardHookManager extends EventEmitter {
           this.emit('release')
           return
         }
+        if (msg.kind === 'hook-error') {
+          Atomics.store(this.installedView, 0, 0)
+          return
+        }
         if (msg.kind === 'error') {
-          this.enabled = false
+          this.grabRequested = false
           this.available = false
           Atomics.store(this.activeView, 0, 0)
+          Atomics.store(this.installedView, 0, 0)
           return
         }
         if (msg.kind === 'key') {
@@ -343,20 +445,48 @@ export class RdpKeyboardHookManager extends EventEmitter {
       })
 
       worker.on('error', () => {
-        this.enabled = false
         Atomics.store(this.activeView, 0, 0)
+        Atomics.store(this.installedView, 0, 0)
         this.worker = null
         this.workerThreadId = 0
       })
 
       worker.on('exit', () => {
+        Atomics.store(this.installedView, 0, 0)
         this.worker = null
         this.workerThreadId = 0
       })
 
       this.worker = worker
+      return true
     } catch {
       this.available = false
+      return false
+    }
+  }
+
+  private shouldHookBeActive(): boolean {
+    return this.available && this.grabRequested && this.windowActive
+  }
+
+  private syncHookState(forceReinstall: boolean): void {
+    if (!this.shouldHookBeActive()) {
+      Atomics.store(this.activeView, 0, 0)
+      this.postControlMessage(WM_APP_UNINSTALL_HOOK)
+      return
+    }
+
+    Atomics.store(this.activeView, 0, 1)
+    if (!this.ensureWorker()) {
+      Atomics.store(this.activeView, 0, 0)
+      return
+    }
+
+    const isInstalled = Atomics.load(this.installedView, 0) === 1
+    if (forceReinstall || !isInstalled) {
+      this.lastObservedHookSeq = Atomics.load(this.hookSeqView, 0)
+      this.lastInstallSentAt = this.now()
+      this.postControlMessage(WM_APP_INSTALL_HOOK)
     }
   }
 
@@ -372,30 +502,116 @@ export class RdpKeyboardHookManager extends EventEmitter {
     Atomics.store(this.hwndView, 0, hwnd)
   }
 
+  /**
+   * 同步主窗口是否处于可拦截状态（前台聚焦、可见、未锁定/未锁屏）。
+   * 失焦或锁屏时主动卸载系统低级钩子，聚焦或解锁时重新安装，从源头避免长时间空闲后被 Windows 静默摘除。
+   */
+  setWindowActive(active: boolean): void {
+    const next = Boolean(active)
+    const changed = this.windowActive !== next
+    this.windowActive = next
+    if (!this.available) return
+
+    if (!next) {
+      Atomics.store(this.activeView, 0, 0)
+      this.postControlMessage(WM_APP_UNINSTALL_HOOK)
+      return
+    }
+
+    if (this.grabRequested) {
+      // 每次切回前台或解锁都强制重新安装一个干净的钩子
+      this.syncHookState(changed || Atomics.load(this.installedView, 0) === 0)
+    }
+  }
+
   setGrabEnabled(enable: boolean): boolean {
-    if (!this.available || process.platform !== 'win32') {
-      this.enabled = false
+    if (!this.available) {
+      this.grabRequested = false
       Atomics.store(this.activeView, 0, 0)
       return false
     }
     if (enable) {
-      this.ensureWorker()
-      if (!this.worker) {
-        this.enabled = false
+      this.grabRequested = true
+      if (!this.windowActive) {
+        Atomics.store(this.activeView, 0, 0)
+        return true
+      }
+      if (!this.ensureWorker()) {
+        this.grabRequested = false
         Atomics.store(this.activeView, 0, 0)
         return false
       }
-      this.enabled = true
-      Atomics.store(this.activeView, 0, 1)
+      // 显式开启时始终刷新挂载，确保手动开关按钮也可恢复异常钩子
+      this.syncHookState(true)
       return true
     }
-    this.enabled = false
-    Atomics.store(this.activeView, 0, 0)
+    this.grabRequested = false
+    this.syncHookState(false)
     return false
   }
 
+  /**
+   * 强制重新挂载钩子（用于系统休眠唤醒、锁屏解锁或自检发现钩子被系统静默摘除时自愈）。
+   */
+  reinstallHook(bypassCooldown = false): boolean {
+    if (!this.shouldHookBeActive()) return false
+    const now = this.now()
+    if (!bypassCooldown && now - this.lastInstallSentAt < REINSTALL_COOLDOWN_MS) {
+      return false
+    }
+    this.syncHookState(true)
+    return true
+  }
+
+  /**
+   * 当主窗口渲染进程收到真实按键时调用：
+   * 若独占已开启但钩子计数未随按键增长，说明 WH_KEYBOARD_LL 已被 Windows 静默摘除，立即触发自愈重装。
+   */
+  notifyRendererKeyInput(): boolean {
+    if (!this.shouldHookBeActive()) return false
+    const now = this.now()
+    if (now - this.lastInstallSentAt < INSTALL_GRACE_MS) {
+      this.lastObservedHookSeq = Atomics.load(this.hookSeqView, 0)
+      return false
+    }
+    const currentSeq = Atomics.load(this.hookSeqView, 0)
+    const isInstalled = Atomics.load(this.installedView, 0) === 1
+    if (!isInstalled || currentSeq === this.lastObservedHookSeq) {
+      return this.reinstallHook(false)
+    }
+    this.lastObservedHookSeq = currentSeq
+    return false
+  }
+
+  /** 测试辅助：读取或模拟共享内存中的钩子状态 */
+  getHookDiagnostics(): {
+    grabRequested: boolean
+    windowActive: boolean
+    activeFlag: number
+    installedFlag: number
+    hookSeq: number
+  } {
+    return {
+      grabRequested: this.grabRequested,
+      windowActive: this.windowActive,
+      activeFlag: Atomics.load(this.activeView, 0),
+      installedFlag: Atomics.load(this.installedView, 0),
+      hookSeq: Atomics.load(this.hookSeqView, 0)
+    }
+  }
+
+  /** 测试辅助：模拟底层钩子状态与按键回调计数 */
+  simulateHookStateForTest(patch: { installed?: boolean; bumpSeq?: number }): void {
+    if (patch.installed !== undefined) {
+      Atomics.store(this.installedView, 0, patch.installed ? 1 : 0)
+    }
+    if (patch.bumpSeq) {
+      Atomics.add(this.hookSeqView, 0, patch.bumpSeq)
+    }
+  }
+
   isGrabEnabled(): boolean {
-    return this.enabled
+    return this.grabRequested
   }
 
   isSupported(): boolean {
@@ -403,9 +619,16 @@ export class RdpKeyboardHookManager extends EventEmitter {
   }
 
   dispose(): void {
-    this.enabled = false
+    this.grabRequested = false
+    this.windowActive = false
     Atomics.store(this.activeView, 0, 0)
     Atomics.store(this.hwndView, 0, 0n)
+    Atomics.store(this.installedView, 0, 0)
+
+    if (this.customBackend) {
+      this.customBackend.disposeWorker()
+      return
+    }
 
     const worker = this.worker
     const tid = this.workerThreadId
@@ -415,7 +638,7 @@ export class RdpKeyboardHookManager extends EventEmitter {
     if (tid > 0 && this.postThreadMessageFn) {
       try {
         // 发送 WM_QUIT 优雅退出 GetMessageW 循环并卸载系统钩子
-        this.postThreadMessageFn(tid, 0x0012, 0, 0)
+        this.postThreadMessageFn(tid, WM_QUIT, 0, 0)
       } catch {
         // ignore
       }
