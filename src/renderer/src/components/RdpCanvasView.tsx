@@ -752,7 +752,8 @@ export const RdpCanvasView: React.FC<{
 
               ui.setEnableClipboard(true)
               ui.setEnableAutoClipboard(true)
-              ui.setKeyboardUnicodeMode(true)
+              // 使用硬件扫描码模式而非 Unicode 模式，确保按键正常进入远端 IME（否则远端中文输入法会被绕过、只能打出英文）
+              ui.setKeyboardUnicodeMode(false)
               ui.setScale(fitWindowRef.current ? (SCREEN_SCALE_FIT as never) : (SCREEN_SCALE_REAL as never))
 
               // 启用原生桌面 RDP 剪贴板文件传输（支持本地 ↔ 远程直接 Ctrl+C / Ctrl+V）
