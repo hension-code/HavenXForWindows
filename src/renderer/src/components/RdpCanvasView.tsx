@@ -51,6 +51,7 @@ import {
   type RemoteFilesOffer
 } from './nativeRdpFileTransfer'
 import { RdpAudioPlayer } from './rdpAudioPlayer'
+import { createCursorFixedRdpBackend, type CursorFixController } from './rdpCursorFix'
 
 // 全局仅初始化一次 IronRDP WASM 运行时
 let rdpWasmInitPromise: Promise<void> | null = null
@@ -703,6 +704,7 @@ export const RdpCanvasView: React.FC<{
     let disposed = false
     let mountedEl: IronRemoteDesktopElement | null = null
     let ftProvider: NativeRdpFileTransferProvider | null = null
+    let cursorFix: CursorFixController | null = null
     const audioPlayer = new RdpAudioPlayer()
     audioPlayer.setMuted(muted)
     audioRef.current = audioPlayer
@@ -728,7 +730,8 @@ export const RdpCanvasView: React.FC<{
         if (disposed) return
 
         const el = document.createElement('iron-remote-desktop') as IronRemoteDesktopElement
-        el.module = Backend
+        cursorFix = createCursorFixedRdpBackend(Backend, () => uiRef.current)
+        el.module = cursorFix.module
         el.scale = fitWindow ? 'fit' : 'real'
         el.flexcenter = 'true'
         el.verbose = 'false'
@@ -1020,6 +1023,10 @@ export const RdpCanvasView: React.FC<{
         if (fileTransferRef.current === ftProvider) {
           fileTransferRef.current = null
         }
+      }
+      if (cursorFix) {
+        cursorFix.dispose()
+        cursorFix = null
       }
       if (uiRef.current) {
         try {
