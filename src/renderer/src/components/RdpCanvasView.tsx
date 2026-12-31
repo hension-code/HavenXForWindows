@@ -251,6 +251,14 @@ const SHORTCUT_PRESETS: Array<{
   { label: 'Win + X (系统菜单)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'KeyX', key: 'x' }] },
   { label: 'Win + Tab (任务视图)', keys: [{ code: 'MetaLeft', key: 'Meta' }, { code: 'Tab', key: 'Tab' }] },
   { label: 'Alt + Tab (切换窗口)', keys: [{ code: 'AltLeft', key: 'Alt' }, { code: 'Tab', key: 'Tab' }] },
+  {
+    label: 'Ctrl + Shift + Esc (任务管理器)',
+    keys: [
+      { code: 'ControlLeft', key: 'Control' },
+      { code: 'ShiftLeft', key: 'Shift' },
+      { code: 'Escape', key: 'Escape' }
+    ]
+  },
   { label: 'Alt + F4 (关闭窗口)', keys: [{ code: 'AltLeft', key: 'Alt' }, { code: 'F4', key: 'F4' }] }
 ]
 

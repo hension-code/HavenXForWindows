@@ -92,3 +92,64 @@ export function winVkToDomKey(vkCode: number, isExtended: boolean): DomKeyMappin
   }
   return VK_MAP[vkCode] ?? null
 }
+
+export interface RdpShortcutState {
+  winDown: boolean
+  altDown: boolean
+  ctrlDown: boolean
+  shiftDown: boolean
+  wasSwallowed: boolean
+}
+
+/**
+ * 判断按键是否属于需要从宿主机截获并转发给远程的 Windows 系统快捷键。
+ * 该函数会被内嵌到键盘钩子 Worker 中执行，必须保持为不依赖外部变量的纯函数。
+ */
+export function shouldCaptureRdpShortcut(
+  vkCode: number,
+  isDown: boolean,
+  state: RdpShortcutState
+): boolean {
+  const VK_TAB = 0x09
+  const VK_ESCAPE = 0x1b
+  const VK_SPACE = 0x20
+  const VK_SNAPSHOT = 0x2c
+  const VK_LWIN = 0x5b
+  const VK_RWIN = 0x5c
+  const VK_F4 = 0x73
+  const VK_NUMLOCK = 0x90
+
+  if (vkCode === VK_LWIN || vkCode === VK_RWIN) {
+    // 吞掉本机 Win 键，防止弹出本机开始菜单或触发本机 Win+* 热键
+    return true
+  }
+  if (isDown && state.winDown) {
+    // Win 键按住期间的所有按键（如 Win+E / Win+R / Win+D / Win+Tab / Win+Ctrl+Shift+B）一律转发
+    return true
+  }
+  if (
+    isDown &&
+    state.altDown &&
+    (vkCode === VK_TAB || vkCode === VK_ESCAPE || vkCode === VK_F4 || vkCode === VK_SPACE)
+  ) {
+    // Alt+Tab / Alt+Esc / Alt+F4 / Alt+Space 交给远程处理
+    return true
+  }
+  if (isDown && state.ctrlDown && vkCode === VK_ESCAPE) {
+    // Ctrl+Esc 与 Ctrl+Shift+Esc（打开任务管理器）都交给远程处理
+    return true
+  }
+  if (isDown && state.altDown && state.shiftDown && vkCode === VK_NUMLOCK) {
+    // Alt+Shift+NumLock（鼠标键）这一三键无障碍快捷键也交给远程处理
+    return true
+  }
+  if (isDown && vkCode === VK_SNAPSHOT) {
+    // PrintScreen（含 Alt+PrintScreen / Alt+Shift+PrintScreen / Win+PrintScreen）交给远程处理
+    return true
+  }
+  if (!isDown && state.wasSwallowed) {
+    // 凡是按下时被吞掉的键，抬起时必须也吞掉并配对释放，杜绝卡键
+    return true
+  }
+  return false
+}

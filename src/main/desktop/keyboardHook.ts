@@ -1,6 +1,10 @@
 import { EventEmitter } from 'events'
 import { Worker } from 'worker_threads'
-import { winVkToDomKey, type RdpCapturedKeyEvent } from '@shared/rdpKeyboard'
+import {
+  shouldCaptureRdpShortcut,
+  winVkToDomKey,
+  type RdpCapturedKeyEvent
+} from '@shared/rdpKeyboard'
 
 interface WorkerKeyMsg {
   kind: 'key'
@@ -61,6 +65,8 @@ const VK_RCONTROL = 0xa3;
 const VK_LMENU = 0xa4;
 const VK_RMENU = 0xa5;
 
+const shouldCaptureRdpShortcut = ${shouldCaptureRdpShortcut.toString()};
+
 const user32 = koffi.load('user32.dll');
 const kernel32 = koffi.load('kernel32.dll');
 
@@ -106,6 +112,7 @@ const PeekMessageW = user32.func(
 );
 const GetCurrentThreadId = kernel32.func('uint32_t __stdcall GetCurrentThreadId()');
 const GetModuleHandleW = kernel32.func('uintptr_t __stdcall GetModuleHandleW(const char16_t* lpModuleName)');
+const GetAsyncKeyState = user32.func('int16_t __stdcall GetAsyncKeyState(int vKey)');
 
 let lwinDown = false;
 let rwinDown = false;
@@ -146,6 +153,21 @@ function updateModState(vk, isDown) {
     case VK_RSHIFT: rshiftDown = isDown; break;
     default: break;
   }
+}
+
+// 低级键盘钩子可能因系统静默摘除后被重新安装；此时安装前按下的修饰键不会被钩子看到。
+// 通过 GetAsyncKeyState 同步真实修饰键状态，保证 Ctrl+Shift+Esc 等组合键不会漏判。
+// 注意：当前正在处理的按键在回调内尚未写入异步状态，必须直接采用事件自身的按下/抬起状态。
+function refreshModifiersFromAsync(currentVk, currentIsDown) {
+  const isDown = (vk) => vk === currentVk ? currentIsDown : (GetAsyncKeyState(vk) & 0x8000) !== 0;
+  lwinDown = isDown(VK_LWIN);
+  rwinDown = isDown(VK_RWIN);
+  laltDown = isDown(VK_LMENU);
+  raltDown = isDown(VK_RMENU);
+  lctrlDown = isDown(VK_LCONTROL);
+  rctrlDown = isDown(VK_RCONTROL);
+  lshiftDown = isDown(VK_LSHIFT);
+  rshiftDown = isDown(VK_RSHIFT);
 }
 
 const hookCb = koffi.register((nCode, wParam, lParam) => {
@@ -189,6 +211,7 @@ const hookCb = koffi.register((nCode, wParam, lParam) => {
   const vk = info.vkCode;
   const isExtended = (info.flags & LLKHF_EXTENDED) !== 0;
 
+  refreshModifiersFromAsync(vk, isDown);
   const prevWinDown = lwinDown || rwinDown;
   const altDown = laltDown || raltDown;
   const ctrlDown = lctrlDown || rctrlDown;
@@ -205,27 +228,13 @@ const hookCb = koffi.register((nCode, wParam, lParam) => {
   updateModState(vk, isDown);
   const winDown = lwinDown || rwinDown;
 
-  let shouldSwallow = false;
-
-  if (vk === VK_LWIN || vk === VK_RWIN) {
-    // 吞掉本机 Win 键，防止弹出本机开始菜单或触发本机 Win+* 热键
-    shouldSwallow = true;
-  } else if (isDown && prevWinDown) {
-    // Win 键按住期间的所有按键（如 Win+E / Win+R / Win+D / Win+Tab / Win+方向键）一律按序转发
-    shouldSwallow = true;
-  } else if (isDown && altDown && (vk === VK_TAB || vk === VK_ESCAPE || vk === VK_F4 || vk === VK_SPACE)) {
-    // Alt+Tab / Alt+Esc / Alt+F4 / Alt+Space 交给远程处理
-    shouldSwallow = true;
-  } else if (isDown && ctrlDown && vk === VK_ESCAPE) {
-    // Ctrl+Esc 交给远程处理
-    shouldSwallow = true;
-  } else if (isDown && vk === VK_SNAPSHOT) {
-    // PrintScreen 交给远程处理
-    shouldSwallow = true;
-  } else if (isUp && swallowedVks.has(vk)) {
-    // 凡是按下时被吞掉的键，抬起时必须也吞掉并配对释放，杜绝卡键
-    shouldSwallow = true;
-  }
+  const shouldSwallow = shouldCaptureRdpShortcut(vk, isDown, {
+    winDown: prevWinDown,
+    altDown,
+    ctrlDown,
+    shiftDown,
+    wasSwallowed: swallowedVks.has(vk)
+  });
 
   if (!shouldSwallow) {
     return CallNextHookEx(0, nCode, wParam, lParam);
@@ -276,6 +285,7 @@ function installHook() {
   }
   hhook = next;
   Atomics.store(installedView, 0, 1);
+  refreshModifiersFromAsync();
   return true;
 }
 

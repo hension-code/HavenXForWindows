@@ -339,7 +339,7 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.on('before-input-event', (_ev, input) => {
-    if (input.type === 'keyDown' && !input.isComposing) {
+    if ((input.type === 'keyDown' || input.type === 'keyUp') && !input.isComposing) {
       rdpKeyboardHook?.notifyRendererKeyInput()
     }
   })
